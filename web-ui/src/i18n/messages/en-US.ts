@@ -187,6 +187,7 @@ const enUS = {
       sampleCount: '{count} samples',
       uniqueItems: '{count} unique items',
       highestPrice: 'High ¥{price}',
+      filteredOutliers: 'Excluded {count} outlier price(s)',
       noRange: 'No range yet',
       noSnapshot: 'No market snapshot yet',
       latestSnapshot: 'Updated at {time}',

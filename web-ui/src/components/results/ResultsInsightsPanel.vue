@@ -20,11 +20,13 @@ const summaryCards = computed(() => {
       label: t('results.insights.currentAvg'),
       value: market.avg_price ? `¥${market.avg_price}` : '—',
       hint: t('results.insights.sampleCount', { count: market.sample_count || 0 }),
+      filtered: market.filtered_count || 0,
     },
     {
       label: t('results.insights.historyAvg'),
       value: history.avg_price ? `¥${history.avg_price}` : '—',
       hint: t('results.insights.uniqueItems', { count: history.unique_items || 0 }),
+      filtered: history.filtered_count || 0,
     },
     {
       label: t('results.insights.currentMin'),
@@ -32,6 +34,7 @@ const summaryCards = computed(() => {
       hint: market.max_price
         ? t('results.insights.highestPrice', { price: market.max_price })
         : t('results.insights.noRange'),
+      filtered: market.filtered_count || 0,
     },
   ]
 })
@@ -70,6 +73,9 @@ const latestSnapshotText = computed(() => {
             <p class="text-xs uppercase tracking-[0.18em] text-slate-500">{{ card.label }}</p>
             <p class="mt-3 text-2xl font-semibold text-slate-900">{{ card.value }}</p>
             <p class="mt-2 text-xs text-slate-500">{{ card.hint }}</p>
+            <p v-if="card.filtered > 0" class="mt-1 text-[10px] text-slate-400">
+              {{ t('results.insights.filteredOutliers', { count: card.filtered }) }}
+            </p>
           </article>
         </div>
 

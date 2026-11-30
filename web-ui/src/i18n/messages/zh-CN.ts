@@ -187,6 +187,7 @@ const zhCN = {
       sampleCount: '样本 {count} 条',
       uniqueItems: '唯一商品 {count} 个',
       highestPrice: '最高 ¥{price}',
+      filteredOutliers: '已剔除 {count} 条异常价',
       noRange: '暂无范围',
       noSnapshot: '尚未形成市场快照',
       latestSnapshot: '最近更新于 {time}',

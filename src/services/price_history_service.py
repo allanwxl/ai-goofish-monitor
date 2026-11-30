@@ -16,6 +16,8 @@ from src.infrastructure.persistence.sqlite_connection import sqlite_connection
 
 PRICE_HISTORY_DIR = "price_history"
 DEFAULT_HISTORY_WINDOW_DAYS = 30
+# 低价离群判定：价格低于样本中位数该比例时，视为占位价/配件价，不参与统计
+DEFAULT_OUTLIER_RATIO = 0.2
 
 
 def normalize_keyword_slug(keyword: str) -> str:
@@ -212,12 +214,60 @@ def _dedupe_latest(records: Iterable[dict], group_key: str) -> list[dict]:
     return list(latest_by_key.values())
 
 
+def _valid_prices(records: Iterable[dict]) -> tuple[list[float], int]:
+    """取出有效价格，返回 (有效价格列表, 硬无效值条数)。
+
+    无法解析（非数字）或 <= 0 的价格属于硬无效值，直接丢弃——它们本来就不算
+    有效样本，跟统计性的离群过滤是两回事。
+    """
+    prices: list[float] = []
+    invalid_count = 0
+    for record in records:
+        value = parse_price_value(record.get("price"))
+        if value is None:
+            continue
+        if value <= 0:
+            invalid_count += 1
+            continue
+        prices.append(float(value))
+    return prices, invalid_count
+
+
+def _filter_price_outliers(
+    prices: list[float],
+    *,
+    ratio: float = DEFAULT_OUTLIER_RATIO,
+) -> tuple[list[float], int]:
+    """剔除明显不成比例的低价，返回 (保留价格, 被剔除条数)。
+
+    以样本中位数为基准，低于 中位数 × ratio 的价格视为离群（¥1 占位价、
+    配件价这类）。中位数对离群值不敏感，基准不会被污染；且中位数恒 >= 阈值，
+    因此样本永远不会被清空（至少一半价格保留）。
+    """
+    if len(prices) < 2:
+        return prices, 0
+    reference = float(median(prices))
+    if reference <= 0:
+        return prices, 0
+    threshold = reference * ratio
+    kept = [price for price in prices if price >= threshold]
+    return kept, len(prices) - len(kept)
+
+
 def _summarize_prices(records: Iterable[dict]) -> dict:
-    entries = [record for record in records if parse_price_value(record.get("price")) is not None]
-    prices = [float(record["price"]) for record in entries]
-    if not prices:
+    """汇总一组价格样本。
+
+    sample_count 是参与统计的有效样本数，filtered_count 是被剔除的条数
+    （硬无效值 + 离群低价），两者相加等于能解析出数字的样本总数。
+    """
+    prices, invalid_count = _valid_prices(records)
+    kept, outlier_count = _filter_price_outliers(prices)
+    filtered_count = invalid_count + outlier_count
+
+    if not kept:
         return {
             "sample_count": 0,
+            "filtered_count": filtered_count,
             "avg_price": None,
             "median_price": None,
             "min_price": None,
@@ -225,11 +275,12 @@ def _summarize_prices(records: Iterable[dict]) -> dict:
         }
 
     return {
-        "sample_count": len(prices),
-        "avg_price": round(sum(prices) / len(prices), 2),
-        "median_price": round(float(median(prices)), 2),
-        "min_price": round(min(prices), 2),
-        "max_price": round(max(prices), 2),
+        "sample_count": len(kept),
+        "filtered_count": filtered_count,
+        "avg_price": round(sum(kept) / len(kept), 2),
+        "median_price": round(float(median(kept)), 2),
+        "min_price": round(min(kept), 2),
+        "max_price": round(max(kept), 2),
     }
 
 
@@ -286,7 +337,9 @@ def build_item_price_context(
 
     latest_item_snapshot = item_snapshots[-1]
     price_now = current_price if current_price is not None else parse_price_value(latest_item_snapshot.get("price"))
-    historical_prices = [float(record["price"]) for record in item_snapshots if parse_price_value(record.get("price")) is not None]
+    # 商品自身的历史价格不做离群过滤：那是该商品真实的挂牌历史，过滤会掩盖
+    # 真实降价。这里只剔除无法解析或 <= 0 的硬无效值。
+    historical_prices, _ = _valid_prices(item_snapshots)
     source_snapshots = market_snapshots if market_snapshots is not None else snapshots
     latest_run_id = str(source_snapshots[-1].get("run_id") or "") if source_snapshots else ""
     latest_market = _dedupe_latest(

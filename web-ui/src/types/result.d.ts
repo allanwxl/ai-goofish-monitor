@@ -91,6 +91,7 @@ export interface SoldSummary {
 export interface ResultInsights {
   market_summary: {
     sample_count: number;
+    filtered_count: number;
     avg_price: number | null;
     median_price: number | null;
     min_price: number | null;
@@ -100,6 +101,7 @@ export interface ResultInsights {
   history_summary: {
     unique_items: number;
     sample_count: number;
+    filtered_count: number;
     avg_price: number | null;
     median_price: number | null;
     min_price: number | null;
@@ -108,6 +110,7 @@ export interface ResultInsights {
   daily_trend: Array<{
     day: string;
     sample_count: number;
+    filtered_count: number;
     avg_price: number | null;
     median_price: number | null;
     min_price: number | null;

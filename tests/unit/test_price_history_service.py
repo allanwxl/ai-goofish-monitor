@@ -97,3 +97,200 @@ def test_record_market_snapshots_and_build_price_history_insights(tmp_path, monk
     assert item_context["max_price"] == 10000.0
     assert item_context["price_change_amount"] == -500.0
     assert item_context["deal_label"] == "高性价比"
+
+
+def _items(prices: list[str], prefix: str = "100") -> list[dict]:
+    """按价格列表生成快照用的商品数据。"""
+    return [
+        {
+            "商品ID": f"{prefix}{index}",
+            "商品标题": f"商品 {index}",
+            "当前售价": price,
+            "商品链接": f"https://www.goofish.com/item?id={prefix}{index}",
+        }
+        for index, price in enumerate(prices)
+    ]
+
+
+def test_outlier_prices_excluded_from_market_stats(tmp_path, monkeypatch):
+    """¥1 占位价这类离群低价不参与统计，也不该把最低价打成 ¥1。"""
+    monkeypatch.chdir(tmp_path)
+
+    record_market_snapshots(
+        keyword="k100",
+        task_name="K100 监控",
+        items=_items(["¥3000", "¥4000", "¥5000", "¥1"]),
+        run_id="run-1",
+        snapshot_time="2026-01-01T12:00:00",
+        seen_item_ids=set(),
+    )
+
+    market = build_price_history_insights("k100")["market_summary"]
+    assert market["filtered_count"] == 1
+    assert market["sample_count"] == 3
+    assert market["min_price"] == 3000.0
+    assert market["avg_price"] == 4000.0
+    assert market["median_price"] == 4000.0
+
+
+def test_daily_trend_excludes_outlier_prices(tmp_path, monkeypatch):
+    """每日曲线的均价/中位数同样要清洗，否则曲线会被离群价拉出尖刺。"""
+    monkeypatch.chdir(tmp_path)
+
+    record_market_snapshots(
+        keyword="k100",
+        task_name="K100 监控",
+        items=_items(["¥3000", "¥4000", "¥5000", "¥1"]),
+        run_id="run-1",
+        snapshot_time="2026-01-01T12:00:00",
+        seen_item_ids=set(),
+    )
+
+    trend = build_price_history_insights("k100")["daily_trend"]
+    assert len(trend) == 1
+    assert trend[0]["filtered_count"] == 1
+    assert trend[0]["sample_count"] == 3
+    assert trend[0]["min_price"] == 3000.0
+    assert trend[0]["avg_price"] == 4000.0
+    assert trend[0]["median_price"] == 4000.0
+
+
+def test_history_summary_excludes_outlier_prices(tmp_path, monkeypatch):
+    """历史概览的最低价同样不能是 ¥1。"""
+    monkeypatch.chdir(tmp_path)
+
+    record_market_snapshots(
+        keyword="k100",
+        task_name="K100 监控",
+        items=_items(["¥3000", "¥4000", "¥5000", "¥1"]),
+        run_id="run-1",
+        snapshot_time="2026-01-01T12:00:00",
+        seen_item_ids=set(),
+    )
+
+    history = build_price_history_insights("k100")["history_summary"]
+    assert history["filtered_count"] == 1
+    assert history["min_price"] == 3000.0
+    assert history["avg_price"] == 4000.0
+    # 唯一商品数是覆盖面指标，仍统计全部去重商品
+    assert history["unique_items"] == 4
+
+
+def test_low_price_market_is_not_over_filtered(tmp_path, monkeypatch):
+    """整体价格带本来就低的市场不能被误判成离群。"""
+    monkeypatch.chdir(tmp_path)
+
+    record_market_snapshots(
+        keyword="贴膜",
+        task_name="贴膜监控",
+        items=_items(["¥30", "¥35", "¥40"]),
+        run_id="run-1",
+        snapshot_time="2026-01-01T12:00:00",
+        seen_item_ids=set(),
+    )
+
+    market = build_price_history_insights("贴膜")["market_summary"]
+    assert market["filtered_count"] == 0
+    assert market["sample_count"] == 3
+    assert market["min_price"] == 30.0
+    assert market["avg_price"] == 35.0
+
+
+def test_single_sample_is_never_filtered(tmp_path, monkeypatch):
+    """只有一条样本时不做离群过滤，避免自我剔除。"""
+    monkeypatch.chdir(tmp_path)
+
+    record_market_snapshots(
+        keyword="k100",
+        task_name="K100 监控",
+        items=_items(["¥1"]),
+        run_id="run-1",
+        snapshot_time="2026-01-01T12:00:00",
+        seen_item_ids=set(),
+    )
+
+    market = build_price_history_insights("k100")["market_summary"]
+    assert market["filtered_count"] == 0
+    assert market["sample_count"] == 1
+    assert market["min_price"] == 1.0
+
+
+def test_zero_price_is_ignored(tmp_path, monkeypatch):
+    """¥0 是硬无效值，不进统计，但计入剔除条数。"""
+    monkeypatch.chdir(tmp_path)
+
+    record_market_snapshots(
+        keyword="k100",
+        task_name="K100 监控",
+        items=_items(["¥3000", "¥4000", "¥0"]),
+        run_id="run-1",
+        snapshot_time="2026-01-01T12:00:00",
+        seen_item_ids=set(),
+    )
+
+    market = build_price_history_insights("k100")["market_summary"]
+    assert market["filtered_count"] == 1
+    assert market["sample_count"] == 2
+    assert market["min_price"] == 3000.0
+    assert market["avg_price"] == 3500.0
+
+
+def test_item_own_history_is_not_statistically_filtered(tmp_path, monkeypatch):
+    """商品自身的历史挂牌价是真实数据，不做离群过滤；但市场均价要清洗。"""
+    monkeypatch.chdir(tmp_path)
+
+    record_market_snapshots(
+        keyword="k100",
+        task_name="K100 监控",
+        items=[
+            {
+                "商品ID": "1001",
+                "商品标题": "K100 机器",
+                "当前售价": "¥3000",
+                "商品链接": "https://www.goofish.com/item?id=1001",
+            },
+            {
+                "商品ID": "1002",
+                "商品标题": "K100 套装",
+                "当前售价": "¥4000",
+                "商品链接": "https://www.goofish.com/item?id=1002",
+            },
+        ],
+        run_id="run-1",
+        snapshot_time="2026-01-01T12:00:00",
+        seen_item_ids=set(),
+    )
+    record_market_snapshots(
+        keyword="k100",
+        task_name="K100 监控",
+        items=[
+            {
+                "商品ID": "1001",
+                "商品标题": "K100 机器",
+                "当前售价": "¥1",
+                "商品链接": "https://www.goofish.com/item?id=1001",
+            },
+            {
+                "商品ID": "1003",
+                "商品标题": "K100 全套",
+                "当前售价": "¥5000",
+                "商品链接": "https://www.goofish.com/item?id=1003",
+            },
+        ],
+        run_id="run-2",
+        snapshot_time="2026-01-02T12:00:00",
+        seen_item_ids=set(),
+    )
+
+    snapshots = load_price_snapshots("k100")
+    item_context = build_item_price_context(
+        snapshots,
+        item_id="1001",
+        current_price=1.0,
+    )
+    # 商品自身历史保持原样：两次观察，最低价就是 ¥1
+    assert item_context["observation_count"] == 2
+    assert item_context["min_price"] == 1.0
+    assert item_context["max_price"] == 3000.0
+    # 但市场均价要剔除 ¥1，离群价不能污染市场口径
+    assert item_context["market_avg_price"] == 5000.0
