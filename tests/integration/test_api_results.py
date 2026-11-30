@@ -196,6 +196,14 @@ def test_results_insights_and_export_csv(tmp_path, monkeypatch):
     assert insights["market_summary"]["sample_count"] == 2
     assert len(insights["daily_trend"]) == 2
 
+    article_resp = client.get("/api/results/demo_full_data.jsonl/article")
+    assert article_resp.status_code == 200
+    assert article_resp.json()["latest_median_price"] == 1065
+    assert article_resp.json()["latest_sample_count"] == 2
+    assert article_resp.json()["verdict"] == "insufficient"
+    assert client.get("/api/results/missing_full_data.jsonl/article").status_code == 404
+    assert client.get("/api/results/demo.csv/article").status_code == 400
+
     list_resp = client.get("/api/results/demo_full_data.jsonl")
     assert list_resp.status_code == 200
     items = list_resp.json()["items"]
@@ -412,6 +420,13 @@ def test_results_blacklist_rules_hide_items_from_view_and_insights(tmp_path, mon
     assert insights["market_summary"]["sample_count"] == 1
     assert insights["market_summary"]["avg_price"] == 4200.0
     assert all(point["sample_count"] == 1 for point in insights["daily_trend"])
+
+    article_resp = client.get("/api/results/macbook_air_m1_full_data.jsonl/article")
+    assert article_resp.status_code == 200
+    article = article_resp.json()
+    assert article["latest_sample_count"] == 1
+    assert article["latest_median_price"] == 4200
+    assert [point["median_price"] for point in article["daily_trend"]] == [4300, 4200]
 
     list_resp = client.get("/api/results/macbook_air_m1_full_data.jsonl")
     assert list_resp.status_code == 200

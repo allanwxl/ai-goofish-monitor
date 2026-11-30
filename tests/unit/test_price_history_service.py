@@ -1,9 +1,69 @@
+from datetime import date, timedelta
+
+import pytest
+
 from src.services.price_history_service import (
     build_item_price_context,
+    build_price_article,
     build_price_history_insights,
     load_price_snapshots,
     record_market_snapshots,
 )
+
+
+@pytest.mark.parametrize(
+    "current, latest_count, history_days, age, verdict, reason, change",
+    [
+        (90, 5, 3, 7, "low", None, -10),
+        (90.01, 5, 3, 0, "typical", None, -9.99),
+        (110, 5, 3, 0, "high", None, 10),
+        (90, 5, 3, 8, "insufficient", "stale", -10),
+        (90, 4, 3, 0, "insufficient", "latest_samples", -10),
+        (90, 5, 2, 0, "insufficient", "historical_days", None),
+    ],
+)
+def test_price_article_uses_visible_calendar_samples_and_latest_run(
+    tmp_path, monkeypatch, current, latest_count, history_days, age, verdict, reason, change
+):
+    monkeypatch.chdir(tmp_path)
+    end_day = date(2026, 11, 30)
+
+    def record(day, time, prices):
+        record_market_snapshots(
+            keyword="camera",
+            task_name="Camera",
+            run_id=f"{day}T{time}",
+            snapshot_time=f"{day}T{time}",
+            items=[
+                *({"商品ID": str(index), "当前售价": price} for index, price in enumerate(prices, 1)),
+                {"商品ID": "hidden", "当前售价": 999},
+            ],
+        )
+
+    record(date(2026, 10, 31), "23:50:00", [300] * 3)
+    record(date(2026, 11, 1), "00:20:00", [80] * 3)
+    record(date(2026, 11, 20), "08:00:00", [100] * 3)
+    record(date(2026, 11, 25), "08:00:00", [120] * (3 if history_days == 3 else 2))
+    record(end_day, "08:00:00", [150] * 8)
+    record(end_day, "12:00:00", [current] * latest_count + [1, 1, 1])
+
+    article = build_price_article(
+        "camera", visible_item_ids={str(index) for index in range(1, 9)}, today=end_day + timedelta(days=age)
+    )
+    assert article["keyword"] == "camera"
+    assert article["window_start"] == "2026-11-01"
+    assert article["window_end"] == "2026-11-30"
+    assert [point["day"] for point in article["daily_trend"]] == [
+        "2026-11-01", "2026-11-20", "2026-11-25", "2026-11-30",
+    ]
+    assert article["latest_snapshot_at"] == "2026-11-30T12:00:00"
+    assert article["latest_median_price"] == current
+    assert article["latest_sample_count"] == latest_count
+    assert article["historical_day_count"] == history_days
+    assert article["historical_baseline"] == (100 if history_days == 3 else None)
+    assert article["change_percent"] == change
+    assert article["verdict"] == verdict
+    assert article["insufficient_reason"] == reason
 
 
 def test_record_market_snapshots_and_build_price_history_insights(tmp_path, monkeypatch):

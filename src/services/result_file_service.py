@@ -5,6 +5,7 @@
 from src.infrastructure.persistence.storage_names import normalize_keyword_from_filename
 from src.services.price_history_service import (
     build_item_price_context,
+    build_price_article,
     load_price_snapshots,
     parse_price_value,
 )
@@ -14,6 +15,13 @@ from src.services.result_storage_service import load_visible_result_item_ids
 def validate_result_filename(filename: str) -> None:
     if not filename.endswith(".jsonl") or "/" in filename or ".." in filename:
         raise ValueError("无效的文件名")
+
+
+def build_result_article(filename: str) -> dict:
+    return build_price_article(
+        normalize_keyword_from_filename(filename),
+        visible_item_ids=load_visible_result_item_ids(filename),
+    )
 
 
 def enrich_records_with_price_insight(records: list[dict], filename: str) -> list[dict]:

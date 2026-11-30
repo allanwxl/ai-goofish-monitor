@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useResults } from '@/composables/useResults'
 import type { ResultItem } from '@/types/result.d.ts'
+import ResultArticleDialog from '@/components/results/ResultArticleDialog.vue'
 import ResultsFilterBar from '@/components/results/ResultsFilterBar.vue'
 import ResultsGrid from '@/components/results/ResultsGrid.vue'
 import ResultsInsightsPanel from '@/components/results/ResultsInsightsPanel.vue'
@@ -154,9 +155,10 @@ async function handleSetListingStatus(item: ResultItem, status: 'sold' | 'delist
 
 <template>
   <div>
-    <h1 class="text-2xl font-bold text-gray-800 mb-6">
-      {{ t('results.title') }}
-    </h1>
+    <div class="mb-6 flex flex-wrap items-center justify-between gap-3">
+      <h1 class="text-2xl font-bold text-gray-800">{{ t('results.title') }}</h1>
+      <ResultArticleDialog :key="selectedFile ?? undefined" :filename="selectedFile" />
+    </div>
 
     <div v-if="error" class="app-alert-error mb-4" role="alert">
       <strong class="font-bold">{{ t('common.error') }}</strong>

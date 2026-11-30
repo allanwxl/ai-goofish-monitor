@@ -13,6 +13,21 @@ export interface GetResultContentParams {
   limit?: number;
 }
 
+export interface ResultArticle {
+  keyword: string
+  window_start: string | null
+  window_end: string | null
+  latest_snapshot_at: string | null
+  daily_trend: { day: string; sample_count: number; median_price: number | null }[]
+  latest_sample_count: number
+  latest_median_price: number | null
+  historical_day_count: number
+  historical_baseline: number | null
+  change_percent: number | null
+  verdict: 'low' | 'typical' | 'high' | 'insufficient'
+  insufficient_reason: 'no_snapshots' | 'stale' | 'latest_samples' | 'historical_days' | null
+}
+
 export async function getResultFiles(): Promise<string[]> {
   const data = await http('/api/results/files')
   return data.files || []
@@ -31,6 +46,10 @@ export async function getResultContent(
 
 export async function getResultInsights(filename: string): Promise<ResultInsights> {
   return await http(`/api/results/${filename}/insights`)
+}
+
+export async function getResultArticle(filename: string, signal: AbortSignal): Promise<ResultArticle> {
+  return await http(`/api/results/${encodeURIComponent(filename)}/article`, { signal })
 }
 
 export async function getResultBlacklistRules(filename: string): Promise<{ keywords: string[] }> {

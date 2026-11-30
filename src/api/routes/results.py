@@ -29,6 +29,7 @@ from src.services.item_status_manual_service import (
 )
 from src.services.result_export_service import build_results_csv
 from src.services.result_file_service import (
+    build_result_article,
     enrich_records_with_price_insight,
     validate_result_filename,
 )
@@ -161,6 +162,17 @@ async def get_result_file_insights(filename: str):
         return insights
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/{filename}/article")
+async def get_result_article(filename: str):
+    try:
+        validate_result_filename(filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not await result_file_exists(filename):
+        raise HTTPException(status_code=404, detail="结果文件未找到")
+    return await asyncio.to_thread(build_result_article, filename)
 
 
 @router.get("/{filename}/export")

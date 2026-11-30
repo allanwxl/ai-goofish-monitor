@@ -137,6 +137,15 @@ const zhCN = {
   },
   results: {
     title: '结果查看',
+    article: {
+      generate: '生成公众号文章',
+      preview: '公众号行情稿预览',
+      description: 'HTML 稿件内嵌图表，PNG 可单独上传至公众号编辑器。',
+      loading: '正在生成行情稿…',
+      downloadTrend: '走势图 PNG',
+      downloadComparison: '价位对照 PNG',
+      downloadHtml: '下载 HTML 稿件',
+    },
     filters: {
       loadingTaskNames: '加载任务名称...',
       noResults: '暂无结果，请先运行任务',

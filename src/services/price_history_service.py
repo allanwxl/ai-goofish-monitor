@@ -7,7 +7,8 @@ import json
 import math
 import os
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from statistics import median
 from typing import Any, Iterable, Optional
 
@@ -226,7 +227,7 @@ def _valid_prices(records: Iterable[dict]) -> tuple[list[float], int]:
         value = parse_price_value(record.get("price"))
         if value is None:
             continue
-        if value <= 0:
+        if not math.isfinite(value) or value <= 0:
             invalid_count += 1
             continue
         prices.append(float(value))
@@ -454,4 +455,76 @@ def build_price_history_insights(
         },
         "daily_trend": _build_daily_trend(recent_snapshots),
         "latest_snapshot_at": snapshots[-1].get("snapshot_time"),
+    }
+
+
+def build_price_article(
+    keyword: str,
+    *,
+    visible_item_ids: set[str],
+    today: date | None = None,
+) -> dict:
+    insights = build_price_history_insights(keyword, visible_item_ids=visible_item_ids)
+    latest_snapshot_at = insights["latest_snapshot_at"]
+    end_day = datetime.fromisoformat(latest_snapshot_at).date() if latest_snapshot_at else None
+    start_day = end_day - timedelta(days=DEFAULT_HISTORY_WINDOW_DAYS - 1) if end_day else None
+    window_start = start_day.isoformat() if start_day else None
+    window_end = end_day.isoformat() if end_day else None
+
+    # The results page uses an elapsed-time window. The article uses calendar days.
+    daily_trend = [
+        {"day": point["day"], "sample_count": point["sample_count"], "median_price": point["median_price"]}
+        for point in insights["daily_trend"]
+        if window_start and window_end and window_start <= point["day"] <= window_end
+    ]
+    historical_medians = [
+        Decimal(str(point["median_price"]))
+        for point in daily_trend
+        if point["day"] != window_end and point["sample_count"] >= 3
+    ]
+    baseline = (
+        median(historical_medians).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if len(historical_medians) >= 3 else None
+    )
+    latest = insights["market_summary"]
+    current = latest["median_price"]
+    change_pct = None
+    if baseline and current is not None:
+        change_pct = (Decimal(str(current)) - baseline) / baseline * 100
+
+    reason = None
+    if end_day is None:
+        reason = "no_snapshots"
+    elif ((today or date.today()) - end_day).days > 7:
+        reason = "stale"
+    elif latest["sample_count"] < 5:
+        reason = "latest_samples"
+    elif change_pct is None:
+        reason = "historical_days"
+
+    verdict = "insufficient"
+    if reason is None and change_pct is not None:
+        if change_pct <= -10:
+            verdict = "low"
+        elif change_pct >= 10:
+            verdict = "high"
+        else:
+            verdict = "typical"
+
+    return {
+        "keyword": keyword,
+        "window_start": window_start,
+        "window_end": window_end,
+        "latest_snapshot_at": latest_snapshot_at,
+        "daily_trend": daily_trend,
+        "latest_sample_count": latest["sample_count"],
+        "latest_median_price": current,
+        "historical_day_count": len(historical_medians),
+        "historical_baseline": float(baseline) if baseline is not None else None,
+        "change_percent": (
+            float(change_pct.quantize(Decimal("0.01"), rounding=ROUND_DOWN))
+            if change_pct is not None else None
+        ),
+        "verdict": verdict,
+        "insufficient_reason": reason,
     }

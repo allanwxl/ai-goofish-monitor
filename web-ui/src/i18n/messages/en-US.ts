@@ -137,6 +137,15 @@ const enUS = {
   },
   results: {
     title: 'Results',
+    article: {
+      generate: 'Generate WeChat Article',
+      preview: 'WeChat Market Report Preview',
+      description: 'The Chinese-language HTML includes both charts. Download PNGs to upload separately.',
+      loading: 'Generating the market report…',
+      downloadTrend: 'Trend PNG',
+      downloadComparison: 'Comparison PNG',
+      downloadHtml: 'Download HTML',
+    },
     filters: {
       loadingTaskNames: 'Loading task names...',
       noResults: 'No results yet. Run a task first.',
