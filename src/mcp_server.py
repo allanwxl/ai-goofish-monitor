@@ -12,11 +12,23 @@
 """
 from __future__ import annotations
 
+import sqlite3
 import sys
 
-from src.infrastructure.config.settings import mcp_settings
+from src.infrastructure.persistence.sqlite_connection import get_database_path, sqlite_connection
+from src.mcp import mcp_settings
 from src.mcp.auth import MCPConfigurationError
 from src.mcp.server import create_server, describe_server
+
+
+def validate_database() -> None:
+    path = get_database_path()
+    try:
+        with sqlite_connection(path, read_only=True) as conn:
+            for table in ("result_items", "price_snapshots", "result_blacklist_rules"):
+                conn.execute(f"SELECT 1 FROM {table} LIMIT 0")
+    except sqlite3.Error as exc:
+        raise MCPConfigurationError(f"无法读取结果库 {path}。请先启动主应用初始化数据库。详情：{exc}") from exc
 
 
 def main() -> int:
@@ -30,11 +42,12 @@ def main() -> int:
 
     try:
         server = create_server()
+        validate_database()
     except MCPConfigurationError as exc:
         print(f"配置错误：{exc}")
         return 1
 
-    print(describe_server(server))
+    print(describe_server())
     print()
 
     try:

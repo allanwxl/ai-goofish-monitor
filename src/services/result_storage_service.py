@@ -338,18 +338,45 @@ def _query_result_records_sync(
     listing_status: list[str] | None,
 ) -> tuple[int, list[dict]]:
     bootstrap_sqlite_storage()
-    offset = max(page - 1, 0) * limit
     with sqlite_connection() as conn:
-        records = _load_filtered_records_from_conn(
+        return query_result_records_from_conn(
             conn,
             filename=filename,
             ai_recommended_only=ai_recommended_only,
             keyword_recommended_only=keyword_recommended_only,
             sort_by=sort_by,
             sort_order=sort_order,
+            page=page,
+            limit=limit,
             include_hidden=include_hidden,
             listing_status=listing_status,
         )
+
+
+def query_result_records_from_conn(
+    conn,
+    *,
+    filename: str,
+    ai_recommended_only: bool,
+    keyword_recommended_only: bool,
+    sort_by: str,
+    sort_order: str,
+    page: int,
+    limit: int,
+    include_hidden: bool,
+    listing_status: list[str] | None = None,
+) -> tuple[int, list[dict]]:
+    offset = max(page - 1, 0) * limit
+    records = _load_filtered_records_from_conn(
+        conn,
+        filename=filename,
+        ai_recommended_only=ai_recommended_only,
+        keyword_recommended_only=keyword_recommended_only,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        include_hidden=include_hidden,
+        listing_status=listing_status,
+    )
     total = len(records)
     return total, records[offset: offset + limit]
 
@@ -512,15 +539,19 @@ def _save_result_blacklist_keywords_sync(filename: str, keywords: list[str]) -> 
 def load_visible_result_item_ids(filename: str) -> set[str]:
     bootstrap_sqlite_storage()
     with sqlite_connection() as conn:
-        visible_records = _load_filtered_records_from_conn(
-            conn,
-            filename=filename,
-            ai_recommended_only=False,
-            keyword_recommended_only=False,
-            sort_by="crawl_time",
-            sort_order="desc",
-            include_hidden=False,
-        )
+        return load_visible_result_item_ids_from_conn(conn, filename)
+
+
+def load_visible_result_item_ids_from_conn(conn, filename: str) -> set[str]:
+    visible_records = _load_filtered_records_from_conn(
+        conn,
+        filename=filename,
+        ai_recommended_only=False,
+        keyword_recommended_only=False,
+        sort_by="crawl_time",
+        sort_order="desc",
+        include_hidden=False,
+    )
     item_ids: set[str] = set()
     for record in visible_records:
         product = record.get("商品信息", {}) or {}

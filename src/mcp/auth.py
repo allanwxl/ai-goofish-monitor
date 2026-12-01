@@ -12,7 +12,7 @@ from __future__ import annotations
 import secrets
 from dataclasses import dataclass
 
-from src.infrastructure.config.settings import mcp_settings
+from src.mcp import mcp_settings
 
 
 class MCPConfigurationError(RuntimeError):

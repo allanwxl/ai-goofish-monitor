@@ -11,8 +11,8 @@ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from src.infrastructure.config.settings import mcp_settings
-from src.mcp.auth import build_token_map
+from src.mcp import mcp_settings
+from src.mcp.auth import build_token_map, parse_api_keys
 from src.mcp.tools import TOOL_NAMES, register_tools
 
 
@@ -28,7 +28,7 @@ SERVER_INSTRUCTIONS = """\
 - get_market_insights：查询关键词级市场行情洞察（均价、中位数、价格区间、日趋势）
 
 注意：
-- 返回的商品信息已做脱敏处理，不包含卖家昵称、头像等个人身份信息
+- 商品明细和历史快照均通过字段白名单去除结构化的卖家身份信息
 - 数据来自定时抓取，存在滞后；请以 latest_crawl_time / latest_snapshot_at 判断数据新鲜度
 - 首次调用建议先执行 list_all_results 确认可用关键词
 """
@@ -59,7 +59,7 @@ def create_server() -> FastMCP:
     return mcp
 
 
-def describe_server(server: FastMCP) -> str:
+def describe_server() -> str:
     """生成启动日志文本（不包含任何 Key 明文）。"""
     allowed = mcp_settings.parsed_allowed_tools()
     tool_names = [
@@ -72,7 +72,7 @@ def describe_server(server: FastMCP) -> str:
         f"  监听地址: http://{host}:{port}/mcp",
         f"  健康检查: http://{host}:{port}/health",
         f"  已注册工具: {', '.join(tool_names) if tool_names else '（无）'}",
-        f"  API Key 数量: {len(mcp_settings.parsed_api_keys())}",
+        f"  API Key 数量: {len(parse_api_keys(mcp_settings.api_keys))}",
     ]
     if host in {"0.0.0.0", "::"}:
         lines.append(

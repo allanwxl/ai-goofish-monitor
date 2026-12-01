@@ -8,13 +8,17 @@ import json
 import socket
 import sqlite3
 
+import httpx
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
-from src.infrastructure.config.settings import mcp_settings
+from src.api.routes import results
 from src.infrastructure.persistence.sqlite_bootstrap import bootstrap_sqlite_storage
 from src.infrastructure.persistence.sqlite_connection import sqlite_connection
+from src.mcp import mcp_settings
 from src.mcp.auth import (
     ApiKeyEntry,
     MCPConfigurationError,
@@ -23,7 +27,10 @@ from src.mcp.auth import (
     verify_api_key,
 )
 from src.mcp.server import create_server
-from src.mcp.tools import redact_record, search_items
+from src.mcp.tools import get_market_insights, get_price_history, list_all_results, redact_record, search_items
+from src.mcp_server import main
+from src.services.price_history_service import record_market_snapshots
+from src.services.result_storage_service import save_result_blacklist_keywords, update_item_status
 
 
 TEST_KEY = "sk-unit-test-key"
@@ -230,6 +237,23 @@ def test_redact_record_handles_non_dict():
     assert redact_record("not a dict") == {}
 
 
+def test_redact_record_only_rebuilds_approved_nested_fields():
+    assert redact_record({
+        "商品信息": {"商品标题": "测试商品", "商品标签": ["包邮", {"卖家昵称": "私有值"}]},
+        "卖家信息": {"卖家昵称": "私有值"},
+        "ai_analysis": {"criteria_analysis": {"seller": "私有值"}, "error": "私有值"},
+        "价格参考": {
+            "当前搜索样本": {"median_price": 100, "seller": "私有值"},
+            "历史价格概览": {"seller": "私有值"},
+        },
+        "price_insight": {"deal_label": "价格正常", "market_avg_price": {"seller": "私有值"}},
+    }) == {
+        "商品信息": {"商品标题": "测试商品", "商品标签": ["包邮"]},
+        "价格参考": {"当前搜索样本": {"median_price": 100}},
+        "price_insight": {"deal_label": "价格正常"},
+    }
+
+
 # —— 工具行为 ——
 
 
@@ -332,15 +356,97 @@ def test_search_items_output_is_redacted(temp_db):
 
 
 def test_list_all_results_reports_stats(temp_db):
-    from src.mcp.tools import list_all_results
-
-    async def scenario():
-        return await list_all_results()
-
-    result = asyncio.run(scenario())
+    result = asyncio.run(list_all_results())
     assert result["total_result_sets"] == 1
     assert result["total_items"] == 5
     assert result["result_sets"][0]["keyword"] == "测试关键词"
+
+
+def test_price_history_returns_latest_matching_snapshots_in_stable_order(temp_db, monkeypatch):
+    from src.services import price_history_service
+
+    def record(run_id, day, prices, *, keyword="测试关键词"):
+        record_market_snapshots(
+            keyword=keyword,
+            task_name="测试任务",
+            run_id=run_id,
+            snapshot_time=f"2026-11-{day}T10:00:00",
+            items=[
+                {"商品ID": f"item-{index}", "当前售价": price, "卖家昵称": "私有值"}
+                for index, price in enumerate(prices)
+            ],
+        )
+
+    record("old", "01", [80])
+    record("first", "02", [90, 130])
+    record("second", "02", [100, 140])
+    record("other-keyword", "03", [200], keyword="其他关键词")
+
+    original = price_history_service._snapshot_from_row
+    decoded_prices = []
+
+    def track_decoded_rows(row):
+        decoded_prices.append(row["price"])
+        return original(row)
+
+    monkeypatch.setattr(price_history_service, "_snapshot_from_row", track_decoded_rows)
+
+    first = asyncio.run(get_price_history("测试关键词", item_id="item-0", limit=2))
+    assert first["total_snapshots"] == 3
+    assert first["returned"] == 2
+    assert [item["run_id"] for item in first["snapshots"]] == ["first", "second"]
+    assert decoded_prices == [90, 100]
+    assert all("seller" not in item for item in first["snapshots"])
+    assert "私有值" not in json.dumps(first, ensure_ascii=False)
+
+    record("new", "03", [110])
+    latest = asyncio.run(get_price_history("测试关键词", limit=1))
+    assert latest["total_snapshots"] == 6
+    assert [item["price"] for item in latest["snapshots"]] == [110]
+
+
+@pytest.mark.parametrize("hide_all", [False, True])
+def test_market_insights_matches_web_and_article_for_visible_results(temp_db, hide_all):
+    keyword = "测试关键词"
+    filename = f"{keyword}_full_data.jsonl"
+    record_market_snapshots(
+        keyword=keyword, task_name="测试任务", run_id="market", snapshot_time="2026-11-30T10:00:00",
+        items=[
+            {"商品ID": f"item-{index}", "当前售价": price}
+            for index, price in enumerate([1000, 1800, 2000, 2400, 1200])
+        ],
+    )
+    asyncio.run(update_item_status(filename, "item-1", "hidden"))
+    asyncio.run(update_item_status(filename, "item-2", "expired"))
+    asyncio.run(save_result_blacklist_keywords(filename, ["测试商品" if hide_all else "测试商品 3"]))
+
+    insights = asyncio.run(get_market_insights(keyword))
+    app = FastAPI()
+    app.include_router(results.router)
+    with TestClient(app) as client:
+        web = client.get(f"/api/results/{filename}/insights").json()
+        article = client.get(f"/api/results/{filename}/article").json()
+
+    count = 0 if hide_all else 2
+    median = None if hide_all else 1100
+    assert insights["market_summary"] == web["market_summary"]
+    assert insights["daily_trend"] == web["daily_trend"]
+    assert insights["has_data"] == (not hide_all)
+    assert insights["market_summary"]["sample_count"] == article["latest_sample_count"] == count
+    assert insights["market_summary"]["median_price"] == article["latest_median_price"] == median
+
+
+def test_mcp_resolves_imported_result_names_from_stored_keywords(temp_db):
+    keyword, filename = "Legacy Camera", "legacy_camera_full_data.jsonl"
+    with sqlite_connection(temp_db) as conn:
+        conn.execute("UPDATE result_items SET keyword = ?, result_filename = ?", (keyword, filename))
+        conn.commit()
+    record_market_snapshots(
+        keyword="legacy_camera", task_name="测试任务", run_id="legacy", snapshot_time="2026-11-30T10:00:00",
+        items=[{"商品ID": "item-0", "当前售价": 800}],
+    )
+    assert asyncio.run(search_items(keyword))["result_filename"] == filename
+    assert asyncio.run(get_market_insights(keyword))["market_summary"]["median_price"] == 800
 
 
 # —— MCP 协议层 ——
@@ -376,15 +482,10 @@ def test_mcp_server_rejects_missing_or_wrong_key(temp_db, api_keys):
                 assert "search_items" in tool_names
                 assert "list_all_results" in tool_names
 
-            # 错误 Key —— 拒绝
-            with pytest.raises(Exception):
-                async with Client(url, auth="wrong-key") as client:
-                    await client.list_tools()
-
-            # 无 Key —— 拒绝
-            with pytest.raises(Exception):
-                async with Client(url) as client:
-                    await client.list_tools()
+            async with httpx.AsyncClient() as client:
+                for headers in ({}, {"Authorization": "Bearer wrong-key"}):
+                    response = await client.post(url, headers=headers)
+                    assert response.status_code == 401
         finally:
             srv.should_exit = True
             await task
@@ -423,16 +524,50 @@ def test_mcp_tools_do_not_write_to_database(temp_db):
         before = conn.execute("SELECT COUNT(*) FROM result_items").fetchone()[0]
 
     async def scenario():
-        from src.mcp.tools import list_all_results
-
         await list_all_results()
         await search_items(keyword="测试关键词", limit=5)
+        await get_price_history("测试关键词")
+        await get_market_insights("测试关键词")
 
     asyncio.run(scenario())
 
     with sqlite_connection(temp_db) as conn:
         after = conn.execute("SELECT COUNT(*) FROM result_items").fetchone()[0]
     assert before == after
+    with sqlite_connection(temp_db, read_only=True) as conn:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("DELETE FROM result_items")
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_mcp_start_rejects_missing_database_or_required_table(tmp_path, monkeypatch, capsys, api_keys, exists):
+    db_path = tmp_path / "db.sqlite3"
+    if exists:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE result_items (id INTEGER PRIMARY KEY)")
+    monkeypatch.setenv("APP_DATABASE_FILE", str(db_path))
+    monkeypatch.setattr(mcp_settings, "enabled", True)
+
+    assert main() == 1
+    message = capsys.readouterr().out
+    assert "请先启动主应用初始化数据库" in message
+    assert str(db_path) in message
+    assert db_path.exists() is exists
+
+
+def test_no_mcp_tool_can_create_a_missing_database(tmp_path, monkeypatch):
+    db_path = tmp_path / "missing" / "app.sqlite3"
+    monkeypatch.setenv("APP_DATABASE_FILE", str(db_path))
+
+    async def scenario():
+        with pytest.raises(ToolError):
+            await list_all_results()
+        for tool in (search_items, get_price_history, get_market_insights):
+            with pytest.raises(ToolError):
+                await tool("测试关键词")
+
+    asyncio.run(scenario())
+    assert not db_path.parent.exists()
 
 
 def test_database_path_is_resolved_from_environment(monkeypatch, tmp_path):

@@ -1,29 +1,26 @@
 """MCP 工具实现（v1，只读）。
 
-所有对外返回的商品记录都经过 `redact_record()` 白名单裁剪：
-只保留对买家有决策价值的字段，剥离卖家昵称、头像、个性签名、
-在售商品列表等个人信息，也不整体外发 `raw_json`。
+商品明细和价格快照各自使用字段白名单，去除结构化的卖家身份信息。
 """
 from __future__ import annotations
 
 import asyncio
 import sqlite3
-from typing import Any
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 from fastmcp.exceptions import ToolError
 
 from src.infrastructure.persistence.sqlite_connection import sqlite_connection
-from src.infrastructure.persistence.storage_names import (
-    build_result_filename,
-    normalize_keyword_from_filename,
-)
+from src.infrastructure.persistence.storage_names import build_result_filename, normalize_keyword_from_filename
 from src.services.price_history_service import (
-    build_price_history_insights,
-    load_price_snapshots,
+    load_price_snapshots_from_conn,
+    query_recent_price_snapshots,
+    summarize_price_history,
 )
 from src.services.result_storage_service import (
-    list_result_filenames,
-    query_result_records,
+    load_visible_result_item_ids_from_conn,
+    query_result_records_from_conn,
 )
 
 
@@ -63,19 +60,23 @@ ALLOWED_ANALYSIS_FIELDS: tuple[str, ...] = (
     "risk_tags",
     "value_score",
     "value_summary",
-    "criteria_analysis",
 )
 
-#: 记录顶层允许外发的字段
 ALLOWED_TOP_LEVEL_FIELDS: tuple[str, ...] = (
     "爬取时间",
     "搜索关键字",
     "任务名称",
-    "商品信息",
-    "卖家信息",
-    "价格参考",
-    "price_insight",
-    "ai_analysis",
+)
+
+PRICE_SUMMARY_FIELDS = ("sample_count", "filtered_count", "avg_price", "median_price", "min_price", "max_price")
+ITEM_PRICE_FIELDS = (
+    "observation_count", "current_price", "avg_price", "median_price", "min_price", "max_price",
+    "first_seen_at", "last_seen_at", "market_avg_price", "market_median_price",
+    "price_change_amount", "price_change_percent", "deal_score", "deal_label",
+)
+SNAPSHOT_FIELDS = (
+    "snapshot_time", "snapshot_day", "run_id", "task_name", "keyword", "item_id", "title",
+    "price", "price_display", "tags", "region", "publish_time", "link",
 )
 
 SORT_COLUMNS = ("crawl_time", "publish_time", "price", "keyword_hit_count")
@@ -93,25 +94,29 @@ MAX_PAGE_SIZE = 100
 DEFAULT_PAGE_SIZE = 20
 
 
-def _pick(source: Any, allowed: tuple[str, ...]) -> dict:
-    """按白名单挑选字典字段；source 非字典时返回空字典。"""
+def _pick(source: Any, allowed: tuple[str, ...], *, string_lists: tuple[str, ...] = ()) -> dict:
     if not isinstance(source, dict):
         return {}
-    return {key: source.get(key) for key in allowed if key in source}
+    result = {}
+    for key in allowed:
+        if key not in source:
+            continue
+        value = source[key]
+        if key in string_lists:
+            if isinstance(value, list):
+                result[key] = [entry for entry in value if isinstance(entry, str)]
+        elif value is None or isinstance(value, (str, int, float, bool)):
+            result[key] = value
+    return result
 
 
 def redact_record(record: dict) -> dict:
-    """对单条结果记录做白名单裁剪。
-
-    这是所有 tool 的统一出口 —— 任何返回商品明细的路径都必须经过它，
-    避免新增字段时遗漏脱敏。
-    """
+    """从源记录逐层挑选允许对外返回的字段。"""
     if not isinstance(record, dict):
         return {}
 
     redacted = _pick(record, ALLOWED_TOP_LEVEL_FIELDS)
-
-    item = _pick(record.get("商品信息"), ALLOWED_ITEM_FIELDS)
+    item = _pick(record.get("商品信息"), ALLOWED_ITEM_FIELDS, string_lists=("商品标签", "商品图片列表"))
     if item:
         redacted["商品信息"] = item
 
@@ -119,9 +124,27 @@ def redact_record(record: dict) -> dict:
     if seller:
         redacted["卖家信息"] = seller
 
-    analysis = _pick(record.get("ai_analysis"), ALLOWED_ANALYSIS_FIELDS)
+    analysis = _pick(record.get("ai_analysis"), ALLOWED_ANALYSIS_FIELDS, string_lists=("risk_tags",))
     if analysis:
         redacted["ai_analysis"] = analysis
+
+    insight = _pick(record.get("price_insight"), ITEM_PRICE_FIELDS)
+    if insight:
+        redacted["price_insight"] = insight
+
+    reference = record.get("价格参考")
+    if isinstance(reference, dict):
+        public_reference = _pick(reference, ("关键词",))
+        for name, fields in (
+            ("当前搜索样本", PRICE_SUMMARY_FIELDS),
+            ("历史价格概览", PRICE_SUMMARY_FIELDS),
+            ("本商品价格位置", ITEM_PRICE_FIELDS),
+        ):
+            values = _pick(reference.get(name), fields)
+            if values:
+                public_reference[name] = values
+        if public_reference:
+            redacted["价格参考"] = public_reference
 
     return redacted
 
@@ -142,23 +165,36 @@ def _validate_sort(sort_by: str, sort_order: str) -> None:
         raise ToolError(f"sort_order 必须是以下之一：{', '.join(SORT_ORDERS)}")
 
 
-def _fetch_result_set_stats() -> list[dict]:
+_Result = TypeVar("_Result")
+
+
+async def _read_results(query: Callable[[sqlite3.Connection], _Result]) -> _Result:
+    def execute() -> _Result:
+        with sqlite_connection(read_only=True) as conn:
+            return query(conn)
+
+    try:
+        return await asyncio.to_thread(execute)
+    except sqlite3.Error as exc:
+        raise ToolError(f"结果库尚未初始化或不可用：{exc}") from exc
+
+
+def _fetch_result_set_stats(conn: sqlite3.Connection) -> list[dict]:
     """一次聚合查询取回各结果集的关键词、商品数与最新爬取时间。
 
     避免对每个结果集单独查询造成 N+1。
     """
-    with sqlite_connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT result_filename,
-                   keyword,
-                   MAX(crawl_time) AS latest_crawl_time,
-                   COUNT(*) AS item_count
-            FROM result_items
-            GROUP BY result_filename, keyword
-            ORDER BY latest_crawl_time DESC, result_filename DESC
-            """
-        ).fetchall()
+    rows = conn.execute(
+        """
+        SELECT result_filename,
+               keyword,
+               MAX(crawl_time) AS latest_crawl_time,
+               COUNT(*) AS item_count
+        FROM result_items
+        GROUP BY result_filename, keyword
+        ORDER BY latest_crawl_time DESC, result_filename DESC
+        """
+    )
     return [
         {
             "result_filename": str(row["result_filename"]),
@@ -170,6 +206,19 @@ def _fetch_result_set_stats() -> list[dict]:
     ]
 
 
+def _resolve_result_filename(conn: sqlite3.Connection, keyword: str) -> str:
+    filename = build_result_filename(keyword)
+    if conn.execute("SELECT 1 FROM result_items WHERE result_filename = ? LIMIT 1", (filename,)).fetchone():
+        return filename
+
+    # Legacy imports preserved source filenames, which can differ from the stored keyword.
+    row = conn.execute(
+        "SELECT result_filename FROM result_items WHERE keyword = ? ORDER BY crawl_time DESC, result_filename LIMIT 1",
+        (keyword,),
+    ).fetchone()
+    return row["result_filename"] if row else filename
+
+
 # —— MCP tools ——
 
 
@@ -179,10 +228,7 @@ async def list_all_results() -> dict:
     返回每个结果集的关键词、已收录商品数与最近一次爬取时间，
     用于让 Agent 了解当前可查询的数据范围。
     """
-    try:
-        stats = await asyncio.to_thread(_fetch_result_set_stats)
-    except sqlite3.OperationalError as exc:
-        raise ToolError(f"结果库尚未初始化或不可用：{exc}") from exc
+    stats = await _read_results(_fetch_result_set_stats)
 
     return {
         "total_result_sets": len(stats),
@@ -223,10 +269,11 @@ async def search_items(
     _validate_page(page, limit)
     _validate_sort(sort_by, sort_order)
 
-    filename = build_result_filename(keyword)
-    try:
-        total_items, items = await query_result_records(
-            filename,
+    def read_items(conn: sqlite3.Connection) -> tuple[str, int, list[dict]]:
+        filename = _resolve_result_filename(conn, keyword)
+        total, items = query_result_records_from_conn(
+            conn,
+            filename=filename,
             ai_recommended_only=ai_recommended_only,
             keyword_recommended_only=keyword_recommended_only,
             sort_by=sort_by,
@@ -235,8 +282,9 @@ async def search_items(
             limit=limit,
             include_hidden=include_hidden,
         )
-    except sqlite3.OperationalError as exc:
-        raise ToolError(f"结果库尚未初始化或不可用：{exc}") from exc
+        return filename, total, items
+
+    filename, total_items, items = await _read_results(read_items)
 
     return {
         "keyword": keyword,
@@ -253,7 +301,7 @@ async def get_price_history(keyword: str, item_id: str = "", limit: int = 50) ->
 
     Args:
         keyword: 监控关键词。
-        item_id: 指定商品 ID；留空表示返回该关键词下的全部快照。
+        item_id: 指定商品 ID，留空时查询该关键词下所有商品的快照。
         limit: 最多返回条数，默认 50，最大 500。
     """
     keyword = (keyword or "").strip()
@@ -262,27 +310,16 @@ async def get_price_history(keyword: str, item_id: str = "", limit: int = 50) ->
     if limit < 1 or limit > 500:
         raise ToolError("limit 必须在 1 到 500 之间")
 
-    try:
-        snapshots = await asyncio.to_thread(load_price_snapshots, keyword)
-    except sqlite3.OperationalError as exc:
-        raise ToolError(f"结果库尚未初始化或不可用：{exc}") from exc
-
-    if item_id:
-        snapshots = [
-            snapshot
-            for snapshot in snapshots
-            if str(snapshot.get("item_id") or "") == str(item_id)
-        ]
-
-    total = len(snapshots)
-    window = snapshots[-limit:] if total > limit else snapshots
+    total, window = await _read_results(
+        lambda conn: query_recent_price_snapshots(conn, keyword, item_id=item_id, limit=limit)
+    )
 
     return {
         "keyword": keyword,
         "item_id": item_id,
         "total_snapshots": total,
         "returned": len(window),
-        "snapshots": window,
+        "snapshots": [_pick(snapshot, SNAPSHOT_FIELDS, string_lists=("tags",)) for snapshot in window],
     }
 
 
@@ -295,10 +332,16 @@ async def get_market_insights(keyword: str) -> dict:
     if not keyword:
         raise ToolError("keyword 不能为空")
 
-    try:
-        insights = await asyncio.to_thread(build_price_history_insights, keyword)
-    except sqlite3.OperationalError as exc:
-        raise ToolError(f"结果库尚未初始化或不可用：{exc}") from exc
+    def read_market(conn: sqlite3.Connection) -> dict:
+        filename = _resolve_result_filename(conn, keyword)
+        item_ids = load_visible_result_item_ids_from_conn(conn, filename)
+        snapshots = load_price_snapshots_from_conn(conn, normalize_keyword_from_filename(filename)) if item_ids else []
+        return summarize_price_history(
+            snapshots,
+            visible_item_ids=item_ids,
+        )
+
+    insights = await _read_results(read_market)
 
     market_summary = insights.get("market_summary") or {}
     return {
@@ -335,7 +378,6 @@ __all__ = [
     "get_market_insights",
     "get_price_history",
     "list_all_results",
-    "normalize_keyword_from_filename",
     "redact_record",
     "register_tools",
     "search_items",
