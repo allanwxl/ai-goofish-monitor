@@ -13,6 +13,7 @@ httpx[socks]
 Pillow
 pyzbar
 qrcode
+fastmcp==4.1.7
 pytest
 pytest-asyncio
 coverage

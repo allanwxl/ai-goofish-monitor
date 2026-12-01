@@ -245,13 +245,22 @@ def _migrate_result_items_listing_status(conn: sqlite3.Connection) -> None:
 @contextmanager
 def sqlite_connection(
     db_path: str | None = None,
+    *,
+    read_only: bool = False,
 ) -> Iterator[sqlite3.Connection]:
     path = db_path or get_database_path()
-    _prepare_database_file(path)
-    conn = sqlite3.connect(path)
+    if read_only:
+        uri = f"{Path(path).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
+    else:
+        _prepare_database_file(path)
+        conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     try:
-        _apply_pragmas(conn)
+        if read_only:
+            conn.execute("BEGIN")
+        else:
+            _apply_pragmas(conn)
         yield conn
     finally:
         conn.close()

@@ -120,6 +120,17 @@ class AppSettings(_EnvSettings):
         os.makedirs(self.image_save_dir, exist_ok=True)
 
 
+class MCPSettings(_EnvSettings):
+    enabled: bool = _env_field(False, "MCP_ENABLED")
+    host: str = _env_field("127.0.0.1", "MCP_HOST")
+    port: int = _env_field(8001, "MCP_PORT", ge=1, le=65535)
+    api_keys: str = _env_field("", "MCP_API_KEYS")
+    allowed_tools: str = _env_field("", "MCP_ALLOWED_TOOLS")
+
+    def parsed_allowed_tools(self) -> list[str]:
+        return [item.strip() for item in self.allowed_tools.split(",") if item.strip()]
+
+
 # 全局配置实例（单例模式）
 _settings_instance = None
 

@@ -57,6 +57,18 @@ docker compose up -d
     - `images/`  商品图片与任务临时图片目录
     - `config.json`、`jsonl/`、`price_history/`  首次升级到 SQLite 时用于兼容导入的旧数据源
 
+### 可选 MCP 数据服务
+
+MCP 提供结果集、商品明细、价格历史和市场行情四个查询工具。服务器部署使用 `docker-compose.server.yaml`。在 `.env` 中填写 `WEB_PASSWORD` 和自行生成的 `MCP_API_KEYS`，并使用包含 MCP 的 fork 镜像。可通过 `APP_IMAGE` 为主应用和 MCP 指定同一个镜像版本。
+
+```bash
+docker compose -f docker-compose.server.yaml --profile mcp up -d
+curl -f http://127.0.0.1:8001/health
+docker compose -f docker-compose.server.yaml --profile mcp stop mcp
+```
+
+客户端使用 Streamable HTTP 连接 `http://127.0.0.1:8001/mcp`，请求头填写 `Authorization: Bearer <API Key>`。如在本机直接运行 Python，先启动主应用初始化 SQLite，再设置 `MCP_ENABLED=true` 并执行 `python -m src.mcp_server`。两种方式均可用 `MCP_PORT` 调整端口。
+
 ### 数据存储与迁移
 
 - 当前在线主存储为 SQLite，默认路径 `data/app.sqlite3`

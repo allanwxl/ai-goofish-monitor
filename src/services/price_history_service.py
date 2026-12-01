@@ -162,36 +162,58 @@ def record_market_snapshots(
 def load_price_snapshots(keyword: str) -> list[dict]:
     bootstrap_sqlite_storage()
     with sqlite_connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT *
-            FROM price_snapshots
-            WHERE keyword_slug = ?
-            ORDER BY snapshot_time ASC, id ASC
-            """,
-            (normalize_keyword_slug(keyword),),
-        ).fetchall()
-    snapshots: list[dict] = []
-    for row in rows:
-        snapshots.append(
-            {
-                "snapshot_time": row["snapshot_time"],
-                "snapshot_day": row["snapshot_day"],
-                "run_id": row["run_id"],
-                "task_name": row["task_name"],
-                "keyword": row["keyword"],
-                "item_id": row["item_id"],
-                "title": row["title"],
-                "price": row["price"],
-                "price_display": row["price_display"],
-                "tags": json.loads(row["tags_json"] or "[]"),
-                "region": row["region"],
-                "seller": row["seller"],
-                "publish_time": row["publish_time"],
-                "link": row["link"],
-            }
-        )
-    return snapshots
+        return load_price_snapshots_from_conn(conn, keyword)
+
+
+def _snapshot_from_row(row) -> dict:
+    return {
+        "snapshot_time": row["snapshot_time"],
+        "snapshot_day": row["snapshot_day"],
+        "run_id": row["run_id"],
+        "task_name": row["task_name"],
+        "keyword": row["keyword"],
+        "item_id": row["item_id"],
+        "title": row["title"],
+        "price": row["price"],
+        "price_display": row["price_display"],
+        "tags": json.loads(row["tags_json"] or "[]"),
+        "region": row["region"],
+        "seller": row["seller"],
+        "publish_time": row["publish_time"],
+        "link": row["link"],
+    }
+
+
+def load_price_snapshots_from_conn(conn, keyword: str) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT * FROM price_snapshots
+        WHERE keyword_slug = ?
+        ORDER BY snapshot_time ASC, id ASC
+        """,
+        (normalize_keyword_slug(keyword),),
+    )
+    return [_snapshot_from_row(row) for row in rows]
+
+
+def query_recent_price_snapshots(conn, keyword: str, *, item_id: str, limit: int) -> tuple[int, list[dict]]:
+    where = "keyword_slug = ?"
+    params = (normalize_keyword_slug(keyword),)
+    if item_id:
+        where += " AND item_id = ?"
+        params += (item_id,)
+
+    total = conn.execute(f"SELECT COUNT(*) FROM price_snapshots WHERE {where}", params).fetchone()[0]
+    rows = conn.execute(
+        f"""
+        SELECT * FROM price_snapshots
+        WHERE {where}
+        ORDER BY snapshot_time DESC, id DESC
+        LIMIT ?
+        """,
+        (*params, limit),
+    ).fetchall()
+    return total, [_snapshot_from_row(row) for row in reversed(rows)]
 
 
 def delete_price_snapshots(keyword: str) -> int:
@@ -421,7 +443,19 @@ def build_price_history_insights(
     window_days: int = DEFAULT_HISTORY_WINDOW_DAYS,
     visible_item_ids: Optional[set[str]] = None,
 ) -> dict:
-    snapshots = load_price_snapshots(keyword)
+    return summarize_price_history(
+        load_price_snapshots(keyword),
+        window_days=window_days,
+        visible_item_ids=visible_item_ids,
+    )
+
+
+def summarize_price_history(
+    snapshots: list[dict],
+    *,
+    window_days: int = DEFAULT_HISTORY_WINDOW_DAYS,
+    visible_item_ids: Optional[set[str]] = None,
+) -> dict:
     if visible_item_ids is not None:
         snapshots = [
             snapshot
