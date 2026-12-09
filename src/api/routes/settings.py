@@ -41,6 +41,7 @@ from src.services.process_service import ProcessService
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 AI_TEST_PROMPT = "Reply with OK only."
 AI_TEST_MAX_OUTPUT_TOKENS = 32
+AI_TEST_TIMEOUT_SECONDS = 30.0
 
 
 def _reload_env() -> None:
@@ -291,8 +292,7 @@ async def update_ai_settings(settings: AISettingsModel):
 async def test_ai_settings(settings: dict):
     """测试AI模型设置是否有效"""
     try:
-        from openai import OpenAI
-        import httpx
+        from openai import DefaultHttpxClient, OpenAI
 
         stored_api_key = env_manager.get_value("OPENAI_API_KEY", "")
         submitted_api_key = settings.get("OPENAI_API_KEY", "")
@@ -301,12 +301,22 @@ async def test_ai_settings(settings: dict):
         client_params = {
             "api_key": api_key,
             "base_url": settings.get("OPENAI_BASE_URL", ""),
-            "timeout": httpx.Timeout(30.0),
+            # 这里必须传纯数字，不能传 httpx.Timeout 对象：
+            # openai 3.x 底层依赖的是 httpx2 包，与 httpx 是两个不同的包，
+            # 把 httpx.Timeout 传过去会被类型校验拒绝
+            # （Invalid timeout: expected a number, `None`, a tuple or `httpx2.Timeout`）。
+            # 数字对 httpx / httpx2、以及各版本 openai 都通用。
+            "timeout": AI_TEST_TIMEOUT_SECONDS,
         }
 
         proxy_url = settings.get("PROXY_URL", "")
         if proxy_url:
-            client_params["http_client"] = httpx.Client(proxy=proxy_url)
+            # 同样必须用 openai 自带的客户端类，保证与 SDK 内部使用的 httpx 版本一致，
+            # 否则 http_client 会被判定为非法类型。
+            client_params["http_client"] = DefaultHttpxClient(
+                proxy=proxy_url,
+                timeout=AI_TEST_TIMEOUT_SECONDS,
+            )
 
         model_name = settings.get("OPENAI_MODEL_NAME", "")
         client = OpenAI(**client_params)

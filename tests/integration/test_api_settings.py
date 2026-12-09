@@ -553,3 +553,58 @@ def test_ai_test_endpoint_falls_back_to_responses_when_chat_completions_api_404(
     assert request_history[0][1]["messages"][0]["content"] == settings.AI_TEST_PROMPT
     assert request_history[1][0] == "responses"
     assert request_history[1][1]["input"][0]["content"][0]["text"] == settings.AI_TEST_PROMPT
+
+
+def test_ai_test_endpoint_uses_numeric_timeout_and_sdk_http_client(tmp_path, monkeypatch):
+    """回归测试：openai 3.x 底层用的是 httpx2 包。
+
+    传入 httpx.Timeout（另一个包的对象）会被 SDK 拒绝：
+    Invalid timeout: expected a number, `None`, a tuple or `httpx2.Timeout`.
+    """
+    _clear_settings_env(monkeypatch)
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(env_manager, "env_file", env_file)
+    client = _build_settings_client()
+
+    captured = {}
+
+    class _FakeOpenAI:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self.chat = type(
+                "_Chat",
+                (),
+                {"completions": type("_Completions", (), {"create": self._create})()},
+            )()
+
+        def _create(self, **kwargs):
+            return type("_Response", (), {"output_text": "OK"})()
+
+    import openai
+
+    monkeypatch.setattr(openai, "OpenAI", _FakeOpenAI)
+
+    response = client.post(
+        "/api/settings/ai/test",
+        json={
+            "OPENAI_API_KEY": "demo",
+            "OPENAI_BASE_URL": "https://example.com/v1/",
+            "OPENAI_MODEL_NAME": "demo-model",
+            "PROXY_URL": "http://127.0.0.1:7890",
+        },
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["success"] is True
+    assert payload["response"] == "OK"
+
+    # 超时必须是纯数字，任何 httpx.Timeout 对象都会被 httpx2 拒绝
+    timeout = captured["timeout"]
+    assert isinstance(timeout, (int, float))
+    assert not isinstance(timeout, bool)
+
+    # 带代理时，http_client 必须是 openai 自带的客户端类，
+    # 否则与 SDK 内部使用的 httpx 版本不一致，会被判为非法类型
+    assert isinstance(captured["http_client"], openai.DefaultHttpxClient)
