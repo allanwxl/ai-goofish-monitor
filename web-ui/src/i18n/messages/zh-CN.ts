@@ -10,6 +10,7 @@ const zhCN = {
     en: 'English',
   },
   routes: {
+    chatSearch: '对话找商品',
     login: '登录',
     dashboard: '监控概览',
     tasks: '任务管理',
@@ -68,6 +69,7 @@ const zhCN = {
     version: '当前版本',
   },
   sidebar: {
+    chatSearch: '对话找商品',
     dashboard: '监控概览',
     tasks: '任务管理',
     accounts: '账号管理',

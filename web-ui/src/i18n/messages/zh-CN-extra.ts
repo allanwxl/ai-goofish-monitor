@@ -1,4 +1,57 @@
 const zhCNExtra = {
+  chatSearch: {
+    title: '对话找商品',
+    subtitle: '用一句话描述想找的商品，从所有监控任务已保存的历史记录里查找。',
+    newConversation: '新对话',
+    send: '发送',
+    retry: '重试',
+    loading: '加载中...',
+    loadMore: '加载更多',
+    requestFailed: '查找失败，请重试。',
+    needClarification: '请补充一下想找的商品。',
+    currentConditions: '当前条件',
+    defaultScope: '全部任务的历史商品（不含已隐藏）',
+    matchCount: '找到 {count} 件符合全部条件的商品',
+    noMatch: '没有符合全部条件的商品',
+    noMatchHint: '记录里没有能确认满足全部条件的商品，可以放宽或调整条件后继续。',
+    emptyHint: '输入想找的商品开始查找。',
+    inputPlaceholder: '例如：找 3000 元以内的 MacBook Air M1',
+    sort: {
+      label: '排序方式',
+      priceAsc: '价格从低到高',
+      priceDesc: '价格从高到低',
+      newest: '最新抓取',
+    },
+    examples: {
+      budget: '3000 元以内的 MacBook Air M1',
+      memory: '只看 16G 内存的',
+      hidden: '也看看隐藏的',
+    },
+    item: {
+      task: '任务：{task}',
+      noTask: '未记录任务',
+      hidden: '已隐藏',
+      blacklisted: '黑名单隐藏',
+      expired: '已过期',
+    },
+    evidence: {
+      title: '匹配依据：{condition}',
+    },
+    thinking: {
+      streaming: '正在思考…',
+      done: '已思考 {seconds} 秒',
+      waiting: '正在理解你的要求',
+      toggle: '展开或收起思考过程',
+    },
+    stage: {
+      interpreting: '正在理解你的要求…',
+      searching: '正在检索历史商品…',
+      retrying: '模型输出不完整，正在重试…',
+    },
+    card: {
+      open: '查看商品原链接',
+    },
+  },
   tasks: {
     title: '任务管理',
     toasts: {

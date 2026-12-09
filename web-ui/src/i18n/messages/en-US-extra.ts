@@ -1,4 +1,57 @@
 const enUSExtra = {
+  chatSearch: {
+    title: 'Chat Search',
+    subtitle: 'Describe what you are looking for and search saved results from all monitoring tasks.',
+    newConversation: 'New chat',
+    send: 'Send',
+    retry: 'Retry',
+    loading: 'Loading...',
+    loadMore: 'Load more',
+    requestFailed: 'Search failed. Please try again.',
+    needClarification: 'Please clarify what you are looking for.',
+    currentConditions: 'Current conditions',
+    defaultScope: 'All saved items from every task (hidden items excluded)',
+    matchCount: '{count} items match every condition',
+    noMatch: 'No items match every condition',
+    noMatchHint: 'No saved record confirms all conditions. Try relaxing or changing them.',
+    emptyHint: 'Type what you are looking for to start.',
+    inputPlaceholder: 'e.g. MacBook Air M1 under 3000',
+    sort: {
+      label: 'Sort by',
+      priceAsc: 'Price: low to high',
+      priceDesc: 'Price: high to low',
+      newest: 'Recently crawled',
+    },
+    examples: {
+      budget: 'MacBook Air M1 under 3000',
+      memory: 'Only 16GB memory',
+      hidden: 'Include hidden items',
+    },
+    item: {
+      task: 'Task: {task}',
+      noTask: 'No task recorded',
+      hidden: 'Hidden',
+      blacklisted: 'Hidden by rule',
+      expired: 'Expired',
+    },
+    evidence: {
+      title: 'Matched condition: {condition}',
+    },
+    thinking: {
+      streaming: 'Thinking',
+      done: 'Thought for {seconds}s',
+      waiting: 'Understanding your request',
+      toggle: 'Show or hide the reasoning',
+    },
+    stage: {
+      interpreting: 'Understanding your request…',
+      searching: 'Searching saved items…',
+      retrying: 'The response was incomplete, retrying…',
+    },
+    card: {
+      open: 'Open original listing',
+    },
+  },
   tasks: {
     title: 'Tasks',
     toasts: {

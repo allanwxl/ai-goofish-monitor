@@ -11,7 +11,7 @@ interface FetchOptions extends RequestInit {
  * 返回的 409：{ message, reason, paused_until, ... }）。直接 new Error(obj) 会得到
  * "[object Object]"，所以这里统一转成可读文本。
  */
-function extractErrorMessage(errorData: unknown, status: number): string {
+export function extractErrorMessage(errorData: unknown, status: number): string {
   const fallback = `HTTP error! status: ${status}`
   if (!errorData || typeof errorData !== 'object') {
     return typeof errorData === 'string' && errorData ? errorData : fallback

@@ -10,6 +10,7 @@ const enUS = {
     en: 'English',
   },
   routes: {
+    chatSearch: 'Chat Search',
     login: 'Login',
     dashboard: 'Dashboard',
     tasks: 'Tasks',
@@ -68,6 +69,7 @@ const enUS = {
     version: 'Current version',
   },
   sidebar: {
+    chatSearch: 'Chat Search',
     dashboard: 'Dashboard',
     tasks: 'Tasks',
     accounts: 'Accounts',

@@ -306,6 +306,92 @@ class AIClient:
 
         raise RuntimeError("AI 调用在兼容性重试后仍未返回结果")
 
+    async def stream_ai(
+        self,
+        messages: List[Dict],
+        *,
+        temperature: float = 0.1,
+        max_output_tokens: Optional[int] = None,
+        enable_json_output: Optional[bool] = None,
+    ):
+        """流式调用 Chat Completions API，逐段产出内容。
+
+        每段是 ``{"content": str | None, "reasoning": str | None}``：推理模型会把
+        思考过程放在 ``reasoning_content`` 里，这里与最终内容分开返回，调用方可以
+        边接收边展示。输出被 ``max_tokens`` 截断时抛出 ``AIResponseTruncatedError``，
+        由调用方决定是否提高预算重试。
+
+        仅支持 Chat Completions；请求参数与 ``_call_ai`` 共用同一套兼容处理。
+        """
+        if not self.is_available():
+            raise EmptyAIResponseError("AI 客户端不可用。")
+
+        use_response_format = (
+            self.settings.enable_response_format
+            if enable_json_output is None
+            else enable_json_output
+        )
+        use_temperature = True
+        max_attempts = 4
+        if max_output_tokens is None:
+            max_output_tokens = (
+                getattr(self.settings, "max_output_tokens", None)
+                or DEFAULT_MAX_OUTPUT_TOKENS
+            )
+
+        for attempt in range(max_attempts):
+            request_params = build_ai_request_params(
+                CHAT_COMPLETIONS_API_MODE,
+                model=self.settings.model_name,
+                messages=messages,
+                temperature=temperature if use_temperature else None,
+                max_output_tokens=max_output_tokens,
+                enable_json_output=use_response_format,
+            )
+            request_params["stream"] = True
+            try:
+                stream = await self.client.chat.completions.create(**request_params)
+            except Exception as exc:
+                changed = False
+                if use_response_format and is_json_output_unsupported_error(exc):
+                    use_response_format = False
+                    changed = True
+                if use_temperature and is_temperature_unsupported_error(exc):
+                    use_temperature = False
+                    changed = True
+                if changed and attempt < max_attempts - 1:
+                    continue
+                raise
+
+            content_parts: List[str] = []
+            finish_reason = None
+            async for chunk in stream:
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                choice = choices[0]
+                finish_reason = getattr(choice, "finish_reason", None) or finish_reason
+                delta = getattr(choice, "delta", None)
+                if delta is None:
+                    continue
+                content = getattr(delta, "content", None)
+                reasoning = getattr(delta, "reasoning_content", None)
+                if content:
+                    content_parts.append(content)
+                if content or reasoning:
+                    yield {"content": content or None, "reasoning": reasoning or None}
+
+            # 截断时内容不完整，不能当作有效输出交给调用方解析。
+            if finish_reason == "length":
+                raise AIResponseTruncatedError(
+                    f"AI输出被max_tokens上限截断（finish_reason=length），"
+                    f"当前预算={max_output_tokens}"
+                )
+            text = "".join(content_parts).strip()
+            if not text:
+                raise EmptyAIResponseError("AI 未返回任何内容。")
+            return
+
     def _parse_response(self, response_text: str) -> Optional[Dict]:
         """解析 AI 响应"""
         try:

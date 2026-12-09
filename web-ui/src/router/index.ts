@@ -41,6 +41,12 @@ const routes = [
         meta: { titleKey: 'routes.results', requiresAuth: true },
       },
       {
+        path: 'chat',
+        name: 'ChatSearch',
+        component: () => import('@/views/ChatSearchView.vue'),
+        meta: { titleKey: 'routes.chatSearch', requiresAuth: true },
+      },
+      {
         path: 'logs',
         name: 'Logs',
         component: () => import('@/views/LogsView.vue'),

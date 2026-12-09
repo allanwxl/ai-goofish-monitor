@@ -5,8 +5,9 @@ import {
   LayoutDashboard, 
   ListTodo, 
   Users, 
-  Layers, 
-  Terminal, 
+  Layers,
+  MessageSquareText,
+  Terminal,
   Settings2,
   ChevronRight
 } from 'lucide-vue-next'
@@ -24,6 +25,7 @@ const navItems = computed(() => [
   { to: '/tasks', label: t('sidebar.tasks'), icon: ListTodo },
   { to: '/accounts', label: t('sidebar.accounts'), icon: Users },
   { to: '/results', label: t('sidebar.results'), icon: Layers },
+  { to: '/chat', label: t('sidebar.chatSearch'), icon: MessageSquareText },
   { to: '/logs', label: t('sidebar.logs'), icon: Terminal },
   { to: '/settings', label: t('sidebar.settings'), icon: Settings2 },
 ])
