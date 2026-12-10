@@ -1,13 +1,15 @@
 import type { ResultInsights, ResultItem } from '@/types/result.d.ts'
 import { http } from '@/lib/http'
 
+export type ResultSortBy = 'crawl_time' | 'publish_time' | 'price' | 'keyword_hit_count' | 'value_score';
+
 export interface GetResultContentParams {
   recommended_only?: boolean;
   ai_recommended_only?: boolean;
   keyword_recommended_only?: boolean;
   include_hidden?: boolean;
   listing_status?: string[];
-  sort_by?: 'crawl_time' | 'publish_time' | 'price' | 'keyword_hit_count';
+  sort_by?: ResultSortBy;
   sort_order?: 'asc' | 'desc';
   page?: number;
   limit?: number;

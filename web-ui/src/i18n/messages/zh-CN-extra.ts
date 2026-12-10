@@ -51,6 +51,17 @@ const zhCNExtra = {
     card: {
       open: '查看商品原链接',
     },
+    shelf: {
+      title: '匹配结果',
+      searching: '正在按新条件查找，下面仍是上一轮结果',
+      shown: '已显示 {shown} / {total}',
+      loading: '正在读取历史商品…',
+    },
+    welcome: {
+      title: '说一句你想找的',
+      body: '从已保存的监控记录里查找。说完可以接着缩小，比如内存、预算或隐藏商品。',
+    },
+    inputHint: 'Enter 发送，Shift+Enter 换行',
   },
   tasks: {
     title: '任务管理',

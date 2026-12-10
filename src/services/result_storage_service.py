@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from typing import Optional, Sequence
 
 from src.infrastructure.persistence.sqlite_bootstrap import bootstrap_sqlite_storage
-from src.infrastructure.persistence.sqlite_connection import sqlite_connection
+from src.infrastructure.persistence.sqlite_connection import parse_value_score, sqlite_connection
 from src.infrastructure.persistence.storage_names import build_result_filename
 from src.services.price_history_service import parse_price_value
 from src.services.result_blacklist_service import (
@@ -25,6 +25,7 @@ SORT_COLUMN_MAP = {
     "publish_time": "COALESCE(publish_time, '')",
     "price": "COALESCE(price, 0)",
     "keyword_hit_count": "keyword_hit_count",
+    "value_score": "COALESCE(value_score, 0)",
 }
 
 
@@ -210,14 +211,16 @@ def _save_result_record_sync(record: dict, keyword: str) -> bool:
     except (TypeError, ValueError):
         keyword_hit_count = 0
 
+    value_score = parse_value_score(analysis.get("value_score"))
+
     with sqlite_connection() as conn:
         conn.execute(
             """
             INSERT OR IGNORE INTO result_items (
                 result_filename, keyword, task_name, crawl_time, publish_time, price,
                 price_display, item_id, title, link, link_unique_key, seller_nickname,
-                is_recommended, analysis_source, keyword_hit_count, raw_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                is_recommended, analysis_source, keyword_hit_count, value_score, raw_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 build_result_filename(keyword),
@@ -235,6 +238,7 @@ def _save_result_record_sync(record: dict, keyword: str) -> bool:
                 1 if analysis.get("is_recommended") else 0,
                 analysis.get("analysis_source"),
                 keyword_hit_count,
+                value_score,
                 json.dumps(record, ensure_ascii=False),
             ),
         )

@@ -8,7 +8,11 @@ import json
 import threading
 from pathlib import Path
 
-from src.infrastructure.persistence.sqlite_connection import init_schema, sqlite_connection
+from src.infrastructure.persistence.sqlite_connection import (
+    init_schema,
+    parse_value_score,
+    sqlite_connection,
+)
 from src.infrastructure.persistence.storage_names import (
     build_result_filename,
     normalize_keyword_from_filename,
@@ -193,13 +197,15 @@ def _insert_result_record(conn, record: dict, *, keyword: str, filename: str) ->
     except (TypeError, ValueError):
         keyword_hit_count = 0
 
+    value_score = parse_value_score(analysis.get("value_score"))
+
     conn.execute(
         """
         INSERT OR IGNORE INTO result_items (
             result_filename, keyword, task_name, crawl_time, publish_time, price,
             price_display, item_id, title, link, link_unique_key, seller_nickname,
-            is_recommended, analysis_source, keyword_hit_count, raw_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_recommended, analysis_source, keyword_hit_count, value_score, raw_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             result_filename,
@@ -217,6 +223,7 @@ def _insert_result_record(conn, record: dict, *, keyword: str, filename: str) ->
             _as_int(analysis.get("is_recommended", False)),
             analysis.get("analysis_source"),
             keyword_hit_count,
+            value_score,
             json.dumps(record, ensure_ascii=False),
         ),
     )

@@ -51,6 +51,17 @@ const enUSExtra = {
     card: {
       open: 'Open original listing',
     },
+    shelf: {
+      title: 'Matches',
+      searching: 'Searching with the new conditions. These are still the previous matches.',
+      shown: 'Showing {shown} of {total}',
+      loading: 'Loading saved items…',
+    },
+    welcome: {
+      title: 'Describe what you want',
+      body: 'Search saved monitoring records. You can keep narrowing by memory, budget, or hidden items.',
+    },
+    inputHint: 'Enter to send, Shift+Enter for a new line',
   },
   tasks: {
     title: 'Tasks',

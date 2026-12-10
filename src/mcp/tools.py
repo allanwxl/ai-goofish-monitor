@@ -79,7 +79,7 @@ SNAPSHOT_FIELDS = (
     "price", "price_display", "tags", "region", "publish_time", "link",
 )
 
-SORT_COLUMNS = ("crawl_time", "publish_time", "price", "keyword_hit_count")
+SORT_COLUMNS = ("crawl_time", "publish_time", "price", "keyword_hit_count", "value_score")
 SORT_ORDERS = ("asc", "desc")
 
 #: 本服务提供的全部工具名（注册顺序即此顺序）
@@ -256,7 +256,7 @@ async def search_items(
         ai_recommended_only: 只返回 AI 分析判定为推荐的商品。
         keyword_recommended_only: 只返回关键词命中的商品。
         include_hidden: 是否包含被隐藏或已过期的条目。
-        sort_by: 排序字段：crawl_time / publish_time / price / keyword_hit_count。
+        sort_by: 排序字段：crawl_time / publish_time / price / keyword_hit_count / value_score。
         sort_order: 排序方向：asc / desc。
     """
     keyword = (keyword or "").strip()

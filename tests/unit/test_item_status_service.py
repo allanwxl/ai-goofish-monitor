@@ -401,8 +401,71 @@ def test_migration_backfills_columns_missing_from_already_migrated_db(tmp_path, 
         "status_source",
         "status_raw_code",
         "delisted_streak",
+        "value_score",
     ):
         assert column in columns
+
+
+def test_migration_backfills_value_score_from_raw_json(tmp_path, monkeypatch):
+    """旧库升级补充 value_score 列时，应把 raw_json 中的推荐分回填到列中。"""
+    monkeypatch.chdir(tmp_path)
+    db_path = tmp_path / "legacy_value_score.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE app_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute(
+        """
+        CREATE TABLE result_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            result_filename TEXT NOT NULL,
+            keyword TEXT NOT NULL,
+            task_name TEXT NOT NULL,
+            crawl_time TEXT NOT NULL,
+            publish_time TEXT,
+            price REAL,
+            price_display TEXT,
+            item_id TEXT,
+            title TEXT,
+            link TEXT,
+            link_unique_key TEXT NOT NULL,
+            seller_nickname TEXT,
+            is_recommended INTEGER NOT NULL,
+            analysis_source TEXT,
+            keyword_hit_count INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active',
+            raw_json TEXT NOT NULL,
+            UNIQUE(result_filename, link_unique_key)
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO result_items (
+            result_filename, keyword, task_name, crawl_time, item_id, link_unique_key,
+            is_recommended, analysis_source, keyword_hit_count, raw_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "demo_full_data.jsonl",
+            "demo",
+            "Demo",
+            "2026-01-01T00:00:00",
+            "1001",
+            "https://www.goofish.com/item?id=1001",
+            1,
+            "ai",
+            0,
+            json.dumps({"ai_analysis": {"is_recommended": True, "value_score": 82}}),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    with sqlite_connection(str(db_path)) as conn:
+        init_schema(conn)
+        row = conn.execute(
+            "SELECT value_score FROM result_items WHERE item_id = '1001'"
+        ).fetchone()
+    assert row["value_score"] == 82.0
 
 
 def test_apply_listing_status_writes_event_once(tmp_path, monkeypatch):

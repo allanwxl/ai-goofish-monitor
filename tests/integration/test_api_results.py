@@ -1215,3 +1215,46 @@ def test_manual_mark_delisted_is_excluded_from_recheck_queue(tmp_path, monkeypat
 
     queue = load_status_recheck_queue("demo_full_data.jsonl", limit=20)
     assert "1001" not in {entry["item_id"] for entry in queue}
+
+
+def test_results_sort_by_value_score(tmp_path, monkeypatch):
+    """按 AI 推荐值（value_score）支持降序/升序排序，缺省值按 0 处理。"""
+    monkeypatch.chdir(tmp_path)
+    jsonl_dir = tmp_path / "jsonl"
+    jsonl_dir.mkdir(parents=True, exist_ok=True)
+    target_file = jsonl_dir / "demo_full_data.jsonl"
+
+    records = [
+        {
+            "爬取时间": "2026-01-01T01:00:00",
+            "商品信息": {"商品ID": "1001", "当前售价": "¥1000", "商品链接": "https://www.goofish.com/item?id=1001"},
+            "ai_analysis": {"analysis_source": "ai", "is_recommended": False, "value_score": 45, "reason": "一般"},
+        },
+        {
+            "爬取时间": "2026-01-01T02:00:00",
+            "商品信息": {"商品ID": "1002", "当前售价": "¥1200", "商品链接": "https://www.goofish.com/item?id=1002"},
+            "ai_analysis": {"analysis_source": "ai", "is_recommended": True, "value_score": 88, "reason": "很值"},
+        },
+        {
+            "爬取时间": "2026-01-01T03:00:00",
+            "商品信息": {"商品ID": "1003", "当前售价": "¥900", "商品链接": "https://www.goofish.com/item?id=1003"},
+            "ai_analysis": {"analysis_source": "ai", "is_recommended": False, "reason": "未打分"},
+        },
+    ]
+    _write_jsonl(target_file, records)
+
+    client = _client()
+
+    desc_resp = client.get(
+        "/api/results/demo_full_data.jsonl",
+        params={"sort_by": "value_score", "sort_order": "desc"},
+    )
+    assert desc_resp.status_code == 200
+    assert [item["商品信息"]["商品ID"] for item in desc_resp.json()["items"]] == ["1002", "1001", "1003"]
+
+    asc_resp = client.get(
+        "/api/results/demo_full_data.jsonl",
+        params={"sort_by": "value_score", "sort_order": "asc"},
+    )
+    assert asc_resp.status_code == 200
+    assert [item["商品信息"]["商品ID"] for item in asc_resp.json()["items"]] == ["1003", "1001", "1002"]
