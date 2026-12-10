@@ -6,7 +6,9 @@ ARG BASE_IMAGE=ghcr.io/usagi-org/ai-goofish-base:latest
 # 这是运行时能拿到的唯一版本来源，界面顶部徽标就显示它。
 ARG APP_VERSION=unknown
 
-FROM node:22-alpine AS frontend-builder
+# 前端产物 dist/ 与 CPU 架构无关，固定在构建机原生平台（$BUILDPLATFORM）编译一次即可，
+# 避免在 linux/arm64 下通过 QEMU 模拟运行 Node.js（既慢又容易触发 SIGILL 崩溃/卡死）。
+FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-builder
 
 WORKDIR /web-ui
 
