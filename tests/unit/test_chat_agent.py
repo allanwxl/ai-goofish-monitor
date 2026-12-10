@@ -407,3 +407,86 @@ def test_agent_output_schema_rejects_fabricated_product_fields():
     """终态结构里没有商品字段，模型没有地方塞编造的商品。"""
     fields = set(ChatAgentOutput.model_fields)
     assert fields == {"status", "assistant_note", "clarification"}
+
+
+# ── 参数容错与重试预算 ──────────────────────────────────────────────────
+
+
+def test_lenient_args_accept_array_and_localized_values(seeded_db):
+    """模型照抄「当前条件」的数组形状、写中文规格、带单位数值时也必须能跑通。"""
+    model = _scripted_model(
+        [
+            {
+                "tool": chat_agent.SEARCH_TOOL_NAME,
+                "args": {
+                    "max_price": "3000元",
+                    "keywords": [{"label": "机型 MacBook Air M1", "phrases": "macbook air m1"}],
+                    "specs": {"add": [{"kind": "内存", "value": "16G"}]},
+                },
+            },
+            {"output": {"status": "ok", "assistant_note": "已按预算和内存筛选。"}},
+        ]
+    )
+
+    response = _run(model, message="3000 以内 16G 内存的 MacBook Air M1")
+
+    assert response["status"] == "ok"
+    assert response["conditions"]["max_price"] == 3000.0
+    assert response["conditions"]["specs"] == [{"kind": "memory", "value": 16.0}]
+    assert response["conditions"]["keywords"][0]["phrases"] == ["macbook air m1"]
+    assert sorted(item["item_id"] for item in response["items"]) == ["1", "2"]
+
+
+def test_invalid_args_can_be_corrected_on_the_next_attempt(seeded_db):
+    """第一次参数完全无法解析时，模型还有预算自我纠正，而不是整轮直接失败。"""
+    model = _scripted_model(
+        [
+            {"tool": chat_agent.SEARCH_TOOL_NAME, "args": {"max_price": "便宜点的"}},
+            {"tool": chat_agent.SEARCH_TOOL_NAME, "args": {"max_price": 3000}},
+            {"output": {"status": "ok", "assistant_note": "已按 3000 元筛选。"}},
+        ]
+    )
+
+    response = _run(model)
+    assert response["status"] == "ok"
+    assert response["conditions"]["max_price"] == 3000.0
+
+
+def test_persistent_invalid_args_fail_with_short_reason(seeded_db):
+    """模型一直给出非法参数时必须报错，但原因要短，且不能超出请求上限。"""
+    requests = []
+
+    def fn(messages, info):
+        requests.append(1)
+        return ModelResponse(
+            parts=[ToolCallPart(chat_agent.SEARCH_TOOL_NAME, {"max_price": "便宜点的"})]
+        )
+
+    with pytest.raises(InvalidModelOutput) as excinfo:
+        _run(FunctionModel(fn))
+
+    message = str(excinfo.value)
+    assert excinfo.value.reason == "model_invalid_output"
+    assert "docs" not in message and "http" not in message
+    assert len(requests) <= chat_agent.CHAT_USAGE_LIMITS.request_limit
+
+
+def test_retry_budget_is_paired_with_request_limit():
+    """只调 retries 不调 request_limit 的话，错误会变成请求超限，用户看到的还是同一句。"""
+    assert chat_agent.CHAT_USAGE_LIMITS.request_limit >= chat_agent.AGENT_RETRIES + 2
+
+
+def test_user_prompt_does_not_expose_condition_arrays():
+    """提示词里不能出现 keywords / specs 的数组形状，否则模型会照抄成工具参数。"""
+    conditions = normalize_conditions(
+        {
+            "max_price": 3000,
+            "keywords": [{"label": "机型 MacBook Air M1", "phrases": ["macbook air m1"]}],
+            "specs": [{"kind": "memory", "value": 16}],
+        }
+    )
+
+    prompt = chat_agent.build_user_prompt("再便宜点", conditions, TASK_NAMES)
+
+    assert "phrases" not in prompt and '"keywords"' not in prompt
+    assert "价格 ≤ 3000 元" in prompt and "内存 16GB" in prompt

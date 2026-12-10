@@ -282,3 +282,35 @@ def test_handle_chat_blank_message_only_requeries(search_stub):
     result = asyncio.run(handle_chat(message="   ", conditions=BASE, sort_by="crawl_time", sort_order="desc"))
     assert result["status"] == "ok" and result["conditions"] == normalize_conditions(BASE)
     assert search_stub[0][1]["sort_by"] == "crawl_time"
+
+
+# ── Agent 编排失败回退 ──────────────────────────────────────────────────
+
+
+def _boom_agent(monkeypatch):
+    from src.services.chat_agent import agent as chat_agent
+
+    async def boom(**kwargs):
+        raise InvalidModelOutput("Tool 'search_history_tool' exceeded max retries count of 3")
+
+    monkeypatch.setattr(chat_agent, "run_agent_chat", boom)
+
+
+def test_agent_failure_falls_back_to_direct_model(monkeypatch, search_stub):
+    """Agent 编排失败时退回直连链路，而不是把 502 直接甩给用户。"""
+    _boom_agent(monkeypatch)
+    monkeypatch.setattr(chat, "AIClient", lambda: FakeAIClient(reply='{"max_price": 3000}'))
+
+    result = asyncio.run(handle_chat(message="3000 以内", conditions=None))
+
+    assert result["status"] == "ok"
+    assert result["conditions"]["max_price"] == 3000.0
+
+
+def test_agent_failure_respects_fallback_switch(monkeypatch, search_stub):
+    monkeypatch.setenv("CHAT_AGENT_FALLBACK", "false")
+    _boom_agent(monkeypatch)
+    monkeypatch.setattr(chat, "AIClient", lambda: FakeAIClient(reply='{"max_price": 3000}'))
+
+    with pytest.raises(InvalidModelOutput):
+        asyncio.run(handle_chat(message="3000 以内", conditions=None))

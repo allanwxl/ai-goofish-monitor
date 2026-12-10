@@ -56,12 +56,15 @@ from src.services.result_chat_service import (
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL_TIMEOUT_SECONDS = 60.0
+DEFAULT_MODEL_TIMEOUT_SECONDS = 90.0
 MAX_SAMPLE_TITLES = 3
 
-# 一轮对话最多三次模型请求、三次工具调用：够「查一次 → 命中 0 条放宽再查一次」，
-# 又能防止模型在工具之间来回兜圈。
-CHAT_USAGE_LIMITS = UsageLimits(request_limit=3, tool_calls_limit=3)
+# 重试预算必须和请求上限一起调：参数校验失败每重试一次就要再发一次模型请求，
+# 只调 retries 不调 request_limit，错误只会从「exceeded max retries」变成
+# 「request_limit exceeded」，用户看到的还是同一句「模型返回的条件无法识别」。
+# 正常一轮 2 次请求（工具调用 → 终态），放宽重查 3 次，留 3 次给参数自纠错。
+AGENT_RETRIES = 3
+CHAT_USAGE_LIMITS = UsageLimits(request_limit=6, tool_calls_limit=4)
 
 SEARCH_TOOL_NAME = "search_history_tool"
 PRICE_TOOL_NAME = "get_price_overview_tool"
@@ -86,10 +89,24 @@ SYSTEM_PROMPT = """你把用户对二手商品的查找要求，转换成对「�
 - `include_hidden`：默认不显示已隐藏商品；只有用户明确要求时才设 true。
 - `only_available`：用户明确说「只看还在卖的 / 不要已售出的」时设 true。
 - `keywords`：机型、品牌、颜色、版本、成色、屏幕尺寸等文字要求。
+  必须是 `{"add": [...], "remove": [...]}` 对象，**不要**写成数组。
   phrases 用小写，任意一条命中即满足；同一 label 再次出现表示替换该条件。
   内存、硬盘容量不要写在这里，用 `specs`。
 - `specs`：内存 / 硬盘容量，以 GB 计，1TB 按 1024 计算。
+  同样必须是 `{"add": [...], "remove": [...]}` 对象；`kind` 只能填 `memory` 或 `storage`，
+  `value` 填纯数字（16 而不是 "16G"）。
 - `reset`：仅当用户明确要求重新开始、清空全部条件时为 true。
+
+参数示例（照这个形状填）：
+
+```
+{"max_price": 3000, "keywords": {"add": [{"label": "机型 MacBook Air M1", "phrases": ["macbook air m1"]}]}}
+{"specs": {"add": [{"kind": "memory", "value": 16}], "remove": []}}
+{"task_name": "笔记本"}
+```
+
+【当前条件】里展示的是**已生效的完整条件**，只用来判断本轮要改什么；
+它的 `keywords` / `specs` 是数组形式，那是结果而不是你要提交的结构。
 
 ## 需要澄清
 
@@ -126,11 +143,13 @@ def _ensure_model_available(settings: AISettings) -> None:
 
 
 def build_user_prompt(message: str, conditions: dict, task_names: list[str]) -> str:
-    import json
-
+    # 只给模型看人话标签，不给原始 JSON：原始条件里 keywords / specs 是数组，
+    # 模型很容易照抄成工具参数的形状（工具要的是 {add, remove}），那会白白消耗重试预算。
+    labels = describe_conditions(conditions)
+    current = "、".join(labels) if labels else "（暂无任何条件，检索全部未隐藏商品）"
     return (
         "【当前条件】\n"
-        f"{json.dumps(conditions, ensure_ascii=False)}\n\n"
+        f"{current}\n\n"
         "【可选任务名】\n"
         f"{('、'.join(task_names)) or '（暂无）'}\n\n"
         "【用户本轮消息】\n"
@@ -156,7 +175,7 @@ def build_chat_agent(model: Any, settings: AISettings) -> Agent[ChatSearchDeps, 
         output_type=output_type,
         deps_type=ChatSearchDeps,
         system_prompt=SYSTEM_PROMPT,
-        retries=2,
+        retries=AGENT_RETRIES,
     )
 
     @agent.tool
@@ -280,6 +299,24 @@ def _build_response(deps: ChatSearchDeps, output: ChatAgentOutput) -> dict:
     return _ok_response(deps.last_search, output)
 
 
+def _cause_chain(exc: BaseException, limit: int = 4) -> str:
+    """把异常链摊平成一行日志：重试超限本身不含原因，真正的原因在 __cause__ 里。"""
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(parts) < limit:
+        seen.add(id(current))
+        text = " ".join(str(current).split())[:300]
+        parts.append(f"{type(current).__name__}: {text}")
+        current = current.__cause__ or current.__context__
+    return " <- ".join(parts)
+
+
+def _short_detail(exc: BaseException) -> str:
+    """给用户看的简短原因：只留第一句，去掉 pydantic-ai 的文档链接尾巴。"""
+    return str(exc).strip().split(". ")[0].strip()[:120]
+
+
 def _map_exception(exc: BaseException) -> BaseException:
     """把 Agent 内部异常映射成接口约定的错误类型。"""
     if isinstance(exc, (ResultChatError, HistorySearchError)):
@@ -287,10 +324,14 @@ def _map_exception(exc: BaseException) -> BaseException:
     if isinstance(exc, asyncio.TimeoutError):
         return ResultChatError("模型响应超时，请重试。", "model_timeout", 504)
     if isinstance(exc, (UnexpectedModelBehavior, UsageLimitExceeded)):
-        return InvalidModelOutput(str(exc))
+        # 参数校验失败 / 输出校验失败耗尽重试预算：真正的原因在异常链里，必须记日志，
+        # 否则线上只能看到一句「模型返回的条件无法识别」，无从判断模型到底填错了什么。
+        logger.warning("对话找商品（Agent）：模型未能给出可用结果: %s", _cause_chain(exc))
+        return InvalidModelOutput(_short_detail(exc))
     if isinstance(exc, (ValueError, TypeError)):
-        return InvalidModelOutput(str(exc))
-    logger.warning("对话找商品（Agent）：模型调用失败: %s", exc)
+        logger.warning("对话找商品（Agent）：结果解析失败: %s", _cause_chain(exc))
+        return InvalidModelOutput(_short_detail(exc))
+    logger.warning("对话找商品（Agent）：模型调用失败: %s", _cause_chain(exc))
     return ResultChatError("模型调用失败，请重试。", "model_error", 502)
 
 

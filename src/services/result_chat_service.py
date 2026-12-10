@@ -470,15 +470,24 @@ async def handle_chat(
         from src.services.chat_agent.agent import run_agent_chat
 
         task_names = await list_history_task_names()
-        return await run_agent_chat(
-            message=text,
-            conditions=previous,
-            task_names=task_names,
-            page=page,
-            limit=limit,
-            sort_by=sort_by,
-            sort_order=sort_order,
-        )
+        try:
+            return await run_agent_chat(
+                message=text,
+                conditions=previous,
+                task_names=task_names,
+                page=page,
+                limit=limit,
+                sort_by=sort_by,
+                sort_order=sort_order,
+            )
+        except ResultChatError as exc:
+            if not _agent_fallback_enabled() or exc.reason == "model_unavailable":
+                raise
+            # Agent 编排失败（多半是模型参数格式不对）时退回成熟的直连链路，
+            # 而不是把 502 甩给用户；两套链路用的是同一个模型和同一份条件结构。
+            logger.warning(
+                "对话找商品：Agent 编排失败（%s），回退到直连模型链路: %s", exc.reason, exc
+            )
 
     if text:
         task_names = await list_history_task_names()
@@ -651,17 +660,26 @@ async def stream_chat(
         from src.services.chat_agent.agent import stream_agent_chat
 
         task_names = await list_history_task_names()
-        async for event in stream_agent_chat(
-            message=text,
-            conditions=previous,
-            task_names=task_names,
-            page=page,
-            limit=limit,
-            sort_by=sort_by,
-            sort_order=sort_order,
-        ):
-            yield event
-        return
+        try:
+            async for event in stream_agent_chat(
+                message=text,
+                conditions=previous,
+                task_names=task_names,
+                page=page,
+                limit=limit,
+                sort_by=sort_by,
+                sort_order=sort_order,
+            ):
+                yield event
+            return
+        except ResultChatError as exc:
+            if not _agent_fallback_enabled() or exc.reason == "model_unavailable":
+                raise
+            # 已经吐过 stage / thinking 事件也没关系：前端只更新阶段文案，
+            # 回退链路会重新给出完整的 stage → result 序列。
+            logger.warning(
+                "对话找商品：Agent 流式编排失败（%s），回退到直连模型链路: %s", exc.reason, exc
+            )
 
     if text:
         yield _event("stage", {"stage": "interpreting"})
@@ -745,3 +763,8 @@ def _should_use_agent(ai_client: AIClient | None) -> bool:
     if not _env_flag("CHAT_USE_PYDANTIC_AI", True):
         return False
     return _pydantic_ai_available()
+
+
+def _agent_fallback_enabled() -> bool:
+    """Agent 编排失败时是否回退到直连 AIClient 链路（默认开）。"""
+    return _env_flag("CHAT_AGENT_FALLBACK", True)
