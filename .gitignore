@@ -13,5 +13,6 @@ state/
 config.json
 prompts/
 .serena/
+.workbuddy/
 price_history/
 data/
