@@ -18,6 +18,7 @@ from src.infrastructure.persistence.storage_names import (
     normalize_keyword_from_filename,
     normalize_keyword_slug,
 )
+from src.services.product_search_fields import build_search_fields
 
 
 BOOTSTRAP_LOCK = threading.Lock()
@@ -198,14 +199,16 @@ def _insert_result_record(conn, record: dict, *, keyword: str, filename: str) ->
         keyword_hit_count = 0
 
     value_score = parse_value_score(analysis.get("value_score"))
+    search_fields = build_search_fields(item)
 
     conn.execute(
         """
         INSERT OR IGNORE INTO result_items (
             result_filename, keyword, task_name, crawl_time, publish_time, price,
             price_display, item_id, title, link, link_unique_key, seller_nickname,
-            is_recommended, analysis_source, keyword_hit_count, value_score, raw_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_recommended, analysis_source, keyword_hit_count, value_score,
+            search_text, memory_gb, storage_gb, raw_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             result_filename,
@@ -224,6 +227,9 @@ def _insert_result_record(conn, record: dict, *, keyword: str, filename: str) ->
             analysis.get("analysis_source"),
             keyword_hit_count,
             value_score,
+            search_fields["search_text"],
+            search_fields["memory_gb"],
+            search_fields["storage_gb"],
             json.dumps(record, ensure_ascii=False),
         ),
     )

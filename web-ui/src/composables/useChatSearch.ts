@@ -1,15 +1,18 @@
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import * as chatApi from '@/api/chat'
 import type {
+  ChatConditionDiff,
   ChatConditions,
   ChatItem,
   ChatResponse,
   ChatSortBy,
   ChatSortOrder,
+  ChatStage,
 } from '@/types/chat.d'
 
 const PAGE_SIZE = 20
+const VIEW_MODE_STORAGE_KEY = 'chatSearch.viewMode'
 
 /** 流式接口以 error 事件报告的失败 */
 class StreamChatError extends Error {
@@ -25,6 +28,7 @@ export function defaultChatConditions(): ChatConditions {
     min_price: null,
     max_price: null,
     include_hidden: false,
+    only_available: false,
     keywords: [],
     specs: [],
   }
@@ -50,19 +54,88 @@ export interface AssistantChatMessage {
   retryText: string | null
   // 流式输出过程：是否还在等待、当前阶段、模型返回的思考过程及其耗时
   isStreaming?: boolean
-  stage?: 'interpreting' | 'searching' | 'retrying' | null
+  stage?: ChatStage | null
   thinking?: string
   thinkingSeconds?: number
+  /** 模型给出的一句中文总结 */
+  assistantNote?: string | null
+  /** 本轮相对上一轮的条件变更 */
+  conditionDiff?: ChatConditionDiff[]
 }
 
 export type ChatMessage = UserChatMessage | AssistantChatMessage
 
 export type ChatSortOption = 'price_asc' | 'price_desc' | 'time_desc'
 
+export type ConditionChipKind = 'task' | 'price' | 'spec' | 'keyword' | 'hidden' | 'available'
+
+/** 一条可以直接从界面上移除的生效条件 */
+export interface ConditionChip {
+  id: string
+  kind: ConditionChipKind
+  label: string
+  /** 移除时需要用到的定位信息 */
+  payload: { label?: string; kind?: 'memory' | 'storage' }
+}
+
 const SORT_PARAMS: Record<ChatSortOption, [ChatSortBy, ChatSortOrder]> = {
   price_asc: ['price', 'asc'],
   price_desc: ['price', 'desc'],
   time_desc: ['crawl_time', 'desc'],
+}
+
+function readStoredViewMode(): 'grid' | 'list' {
+  try {
+    return localStorage.getItem(VIEW_MODE_STORAGE_KEY) === 'grid' ? 'grid' : 'list'
+  } catch {
+    return 'list'
+  }
+}
+
+function formatPrice(value: number) {
+  return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(2)))
+}
+
+function priceChipLabel(conditions: ChatConditions): string | null {
+  const { min_price: min, max_price: max } = conditions
+  if (min !== null && max !== null) return `${formatPrice(min)}–${formatPrice(max)} 元`
+  if (max !== null) return `≤ ${formatPrice(max)} 元`
+  if (min !== null) return `≥ ${formatPrice(min)} 元`
+  return null
+}
+
+function buildConditionChips(conditions: ChatConditions): ConditionChip[] {
+  const chips: ConditionChip[] = []
+  if (conditions.task_name) {
+    chips.push({ id: 'task', kind: 'task', label: conditions.task_name, payload: {} })
+  }
+  const price = priceChipLabel(conditions)
+  if (price) {
+    chips.push({ id: 'price', kind: 'price', label: price, payload: {} })
+  }
+  for (const spec of conditions.specs) {
+    chips.push({
+      id: `spec:${spec.kind}`,
+      kind: 'spec',
+      label: `${spec.kind === 'memory' ? '内存' : '硬盘'} ${formatPrice(spec.value)}GB`,
+      payload: { kind: spec.kind },
+    })
+  }
+  for (const keyword of conditions.keywords) {
+    chips.push({
+      id: `keyword:${keyword.label}`,
+      kind: 'keyword',
+      label: keyword.label,
+      payload: { label: keyword.label },
+    })
+  }
+  if (conditions.include_hidden) {
+    chips.push({ id: 'hidden', kind: 'hidden', label: '包含隐藏商品', payload: {} })
+  }
+  if (conditions.only_available) {
+    chips.push({ id: 'available', kind: 'available', label: '仅看在售', payload: {} })
+  }
+  return chips
 }
 
 /**
@@ -78,8 +151,17 @@ export function useChatSearch() {
   const isSending = ref(false)
   const isLoadingMore = ref(false)
   const sortOption = ref<ChatSortOption>('price_asc')
+  const viewMode = ref<'grid' | 'list'>(readStoredViewMode())
   const scrollEl = ref<HTMLElement | null>(null)
   let nextId = 1
+
+  watch(viewMode, (mode) => {
+    try {
+      localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode)
+    } catch {
+      // 隐私模式下 localStorage 不可写，忽略即可
+    }
+  })
 
   // 当前条件即最近一条助手消息携带的条件（出错的回复也保留上一轮条件）。
   const conditionLabels = computed(() => {
@@ -88,6 +170,9 @@ export function useChatSearch() {
   })
 
   const hasActiveConditions = computed(() => conditionLabels.value.length > 0)
+
+  /** 当前生效条件拆成可单独移除的芯片。 */
+  const activeConditionChips = computed(() => buildConditionChips(conditions.value))
 
   function sortParams() {
     const [sortBy, sortOrder] = SORT_PARAMS[sortOption.value]
@@ -122,6 +207,8 @@ export function useChatSearch() {
       stage: null,
       thinking: '',
       thinkingSeconds: 0,
+      assistantNote: null,
+      conditionDiff: [],
       ...partial,
     }
     messages.value.push(message)
@@ -208,6 +295,8 @@ export function useChatSearch() {
   function applyResult(reply: AssistantChatMessage, data: ChatResponse) {
     conditions.value = data.conditions
     reply.conditionLabels = data.condition_labels
+    reply.assistantNote = data.assistant_note ?? null
+    reply.conditionDiff = data.condition_diff ?? []
     if (data.status === 'needs_clarification') {
       reply.status = 'needs_clarification'
       reply.text = data.clarification || t('chatSearch.needClarification')
@@ -311,6 +400,83 @@ export function useChatSearch() {
     loadInitialScope()
   }
 
+  /**
+   * 去掉一条生效条件后重新查询。
+   *
+   * 不经过模型：条件本来就已确认，直接按新条件查一次，把结果写回最近一条 ok 回复。
+   */
+  async function requeryWith(next: ChatConditions): Promise<void> {
+    if (isSending.value || isLoadingMore.value) return
+    const reply = lastOkReply()
+    const previous = conditions.value
+    // 先更新本地条件，芯片立刻消失；查询失败时再回滚。
+    conditions.value = next
+    isLoadingMore.value = true
+    try {
+      const data = await chatApi.sendChatMessage({
+        message: '',
+        conditions: next,
+        page: 1,
+        limit: PAGE_SIZE,
+        ...sortParams(),
+      })
+      conditions.value = data.conditions
+      if (reply && data.status === 'ok') {
+        reply.items = data.items
+        reply.page = data.page
+        reply.totalItems = data.total_items
+        reply.conditionLabels = data.condition_labels
+        reply.assistantNote = data.assistant_note ?? null
+        reply.conditionDiff = data.condition_diff ?? []
+      }
+    } catch (e) {
+      conditions.value = previous
+      pushAssistant({
+        status: 'error',
+        text: (e as Error).message || t('chatSearch.requestFailed'),
+        conditionLabels: reply?.conditionLabels ?? [],
+        retryText: null,
+      })
+    } finally {
+      isLoadingMore.value = false
+      scrollToBottom()
+    }
+  }
+
+  function removeConditionChip(chip: ConditionChip): Promise<void> {
+    const next: ChatConditions = {
+      ...conditions.value,
+      keywords: [...conditions.value.keywords],
+      specs: [...conditions.value.specs],
+    }
+    switch (chip.kind) {
+      case 'task':
+        next.task_name = null
+        break
+      case 'price':
+        next.min_price = null
+        next.max_price = null
+        break
+      case 'spec':
+        next.specs = next.specs.filter((spec) => spec.kind !== chip.payload.kind)
+        break
+      case 'keyword':
+        next.keywords = next.keywords.filter((keyword) => keyword.label !== chip.payload.label)
+        break
+      case 'hidden':
+        next.include_hidden = false
+        break
+      case 'available':
+        next.only_available = false
+        break
+    }
+    return requeryWith(next)
+  }
+
+  function clearAllConditions(): Promise<void> {
+    return requeryWith(defaultChatConditions())
+  }
+
   /** 进入页面先按默认范围（所有任务、不含隐藏）查一次，让用户看到起点。 */
   async function loadInitialScope() {
     const reply = pushAssistant({ status: 'ok', conditionLabels: [] })
@@ -329,9 +495,11 @@ export function useChatSearch() {
     conditions,
     conditionLabels,
     hasActiveConditions,
+    activeConditionChips,
     isSending,
     isLoadingMore,
     sortOption,
+    viewMode,
     scrollEl,
     send,
     retry,
@@ -339,5 +507,7 @@ export function useChatSearch() {
     hasMore,
     applySort,
     resetConversation,
+    removeConditionChip,
+    clearAllConditions,
   }
 }

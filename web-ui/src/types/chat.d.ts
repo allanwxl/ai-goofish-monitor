@@ -20,6 +20,8 @@ export interface ChatConditions {
   min_price: number | null
   max_price: number | null
   include_hidden: boolean
+  /** 仅看在售商品；为 false 时后端不会返回该键 */
+  only_available?: boolean
   keywords: ChatKeywordCondition[]
   specs: ChatSpecCondition[]
 }
@@ -56,7 +58,17 @@ export interface ChatItem {
   seller_nickname: string
   is_hidden: boolean
   hidden_reason: 'manual' | 'rule' | 'expired' | null
+  /** 商品在闲鱼上的真实状态；抓取后未复核时为 unknown */
+  listing_status?: 'active' | 'sold' | 'delisted' | 'unknown'
+  /** AI / 关键词规则是否推荐过这件商品 */
+  is_recommended?: boolean
   evidence: ChatEvidence[]
+}
+
+/** 本轮相对上一轮的条件变更 */
+export interface ChatConditionDiff {
+  op: 'add' | 'remove' | 'update'
+  label: string
 }
 
 export interface ChatResponse {
@@ -69,14 +81,25 @@ export interface ChatResponse {
   page: number
   limit: number
   items: ChatItem[]
+  /** 模型给出的一句中文总结；旧链路下为 null */
+  assistant_note?: string | null
+  /** 本轮相对上一轮的条件变更；旧链路下为空数组 */
+  condition_diff?: ChatConditionDiff[]
 }
 
 export type ChatSortBy = 'price' | 'crawl_time'
 export type ChatSortOrder = 'asc' | 'desc'
 
+export type ChatStage =
+  | 'interpreting'
+  | 'searching'
+  | 'relaxing'
+  | 'analyzing_price'
+  | 'retrying'
+
 /** 流式接口推送的事件；result 的结构与 ChatResponse 相同 */
 export type ChatStreamEvent =
-  | { event: 'stage'; data: { stage: 'interpreting' | 'searching' | 'retrying' } }
+  | { event: 'stage'; data: { stage: ChatStage } }
   | { event: 'thinking'; data: { text: string } }
   | { event: 'result'; data: ChatResponse }
   | { event: 'error'; data: { message: string; reason: string } }

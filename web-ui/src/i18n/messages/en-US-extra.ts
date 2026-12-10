@@ -11,6 +11,16 @@ const enUSExtra = {
     needClarification: 'Please clarify what you are looking for.',
     currentConditions: 'Current conditions',
     defaultScope: 'All saved items from every task (hidden items excluded)',
+    clearConditions: 'Clear conditions',
+    removeCondition: 'Remove condition: {label}',
+    viewGrid: 'Grid',
+    viewList: 'List',
+    viewMode: {
+      label: 'Layout',
+    },
+    tabChat: 'Chat',
+    tabResults: 'Matches ({count})',
+    newResultsBanner: '{count} matches updated · View results',
     matchCount: '{count} items match every condition',
     noMatch: 'No items match every condition',
     noMatchHint: 'No saved record confirms all conditions. Try relaxing or changing them.',
@@ -26,6 +36,10 @@ const enUSExtra = {
       budget: 'MacBook Air M1 under 3000',
       memory: 'Only 16GB memory',
       hidden: 'Include hidden items',
+      clearPrice: 'Drop the price limit',
+      clearAll: 'Clear all conditions',
+      onlyAvailable: 'Only items still on sale',
+      newest: 'Sort by most recently crawled',
     },
     item: {
       task: 'Task: {task}',
@@ -33,6 +47,9 @@ const enUSExtra = {
       hidden: 'Hidden',
       blacklisted: 'Hidden by rule',
       expired: 'Expired',
+      recommended: 'AI pick',
+      sold: 'Sold',
+      delisted: 'Delisted',
     },
     evidence: {
       title: 'Matched condition: {condition}',
@@ -46,6 +63,8 @@ const enUSExtra = {
     stage: {
       interpreting: 'Understanding your request…',
       searching: 'Searching saved items…',
+      relaxing: 'No exact match. Relaxing conditions and retrying…',
+      analyzingPrice: 'Analyzing recent price history…',
       retrying: 'The response was incomplete, retrying…',
     },
     card: {

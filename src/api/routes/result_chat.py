@@ -52,6 +52,7 @@ class ChatConditions(BaseModel):
     min_price: Optional[float] = Field(default=None, ge=0)
     max_price: Optional[float] = Field(default=None, ge=0)
     include_hidden: bool = False
+    only_available: bool = False
     keywords: list[ChatKeywordCondition] = Field(default_factory=list)
     specs: list[ChatSpecCondition] = Field(default_factory=list)
 

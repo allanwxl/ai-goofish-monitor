@@ -14,6 +14,7 @@ from src.infrastructure.persistence.sqlite_bootstrap import bootstrap_sqlite_sto
 from src.infrastructure.persistence.sqlite_connection import parse_value_score, sqlite_connection
 from src.infrastructure.persistence.storage_names import build_result_filename
 from src.services.price_history_service import parse_price_value
+from src.services.product_search_fields import build_search_fields
 from src.services.result_blacklist_service import (
     match_blacklist_keywords,
     normalize_blacklist_keywords,
@@ -212,6 +213,7 @@ def _save_result_record_sync(record: dict, keyword: str) -> bool:
         keyword_hit_count = 0
 
     value_score = parse_value_score(analysis.get("value_score"))
+    search_fields = build_search_fields(item)
 
     with sqlite_connection() as conn:
         conn.execute(
@@ -219,8 +221,9 @@ def _save_result_record_sync(record: dict, keyword: str) -> bool:
             INSERT OR IGNORE INTO result_items (
                 result_filename, keyword, task_name, crawl_time, publish_time, price,
                 price_display, item_id, title, link, link_unique_key, seller_nickname,
-                is_recommended, analysis_source, keyword_hit_count, value_score, raw_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                is_recommended, analysis_source, keyword_hit_count, value_score,
+                search_text, memory_gb, storage_gb, raw_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 build_result_filename(keyword),
@@ -239,6 +242,9 @@ def _save_result_record_sync(record: dict, keyword: str) -> bool:
                 analysis.get("analysis_source"),
                 keyword_hit_count,
                 value_score,
+                search_fields["search_text"],
+                search_fields["memory_gb"],
+                search_fields["storage_gb"],
                 json.dumps(record, ensure_ascii=False),
             ),
         )

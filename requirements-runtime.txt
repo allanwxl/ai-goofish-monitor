@@ -14,3 +14,4 @@ Pillow
 pyzbar
 qrcode
 fastmcp==4.1.7
+pydantic-ai-slim[openai]

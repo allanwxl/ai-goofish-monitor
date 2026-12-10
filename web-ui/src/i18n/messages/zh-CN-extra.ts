@@ -11,6 +11,16 @@ const zhCNExtra = {
     needClarification: '请补充一下想找的商品。',
     currentConditions: '当前条件',
     defaultScope: '全部任务的历史商品（不含已隐藏）',
+    clearConditions: '清空条件',
+    removeCondition: '移除条件：{label}',
+    viewGrid: '网格',
+    viewList: '列表',
+    viewMode: {
+      label: '展示方式',
+    },
+    tabChat: '对话',
+    tabResults: '匹配结果 ({count})',
+    newResultsBanner: '已更新 {count} 件匹配商品 · 查看结果',
     matchCount: '找到 {count} 件符合全部条件的商品',
     noMatch: '没有符合全部条件的商品',
     noMatchHint: '记录里没有能确认满足全部条件的商品，可以放宽或调整条件后继续。',
@@ -26,6 +36,10 @@ const zhCNExtra = {
       budget: '3000 元以内的 MacBook Air M1',
       memory: '只看 16G 内存的',
       hidden: '也看看隐藏的',
+      clearPrice: '清空价格限制',
+      clearAll: '清空全部条件',
+      onlyAvailable: '仅看在售商品',
+      newest: '按最新抓取排序',
     },
     item: {
       task: '任务：{task}',
@@ -33,6 +47,9 @@ const zhCNExtra = {
       hidden: '已隐藏',
       blacklisted: '黑名单隐藏',
       expired: '已过期',
+      recommended: 'AI 推荐',
+      sold: '已售',
+      delisted: '已下架',
     },
     evidence: {
       title: '匹配依据：{condition}',
@@ -46,6 +63,8 @@ const zhCNExtra = {
     stage: {
       interpreting: '正在理解你的要求…',
       searching: '正在检索历史商品…',
+      relaxing: '未找到精确匹配，正在放宽条件重查…',
+      analyzingPrice: '正在分析历史价格走势…',
       retrying: '模型输出不完整，正在重试…',
     },
     card: {

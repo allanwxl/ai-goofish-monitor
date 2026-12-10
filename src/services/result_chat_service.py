@@ -25,6 +25,7 @@ from src.services.ai_response_parser import (
     EmptyAIResponseError,
     parse_ai_response_json,
 )
+from src.services.chat_agent.deps import compute_condition_diff
 from src.services.history_search_service import (
     DEFAULT_SORT_BY,
     DEFAULT_SORT_ORDER,
@@ -67,6 +68,7 @@ SYSTEM_PROMPT = """你把用户对二手商品的查找要求，转换成对「�
   「3000 元以内」「不超过 3000」对应 max_price = 3000。
 - "include_hidden"：true / false。默认不显示已隐藏的商品；仅当用户明确要求查看隐藏商品时输出 true，
   明确要求不再查看时输出 false。
+- "only_available"：true / false。默认不限制；仅当用户明确要求只看仍在售的商品时输出 true。
 - "keywords"：机型、品牌、颜色、版本、成色、屏幕尺寸等文字要求的增减，格式：
   {"add": [{"label": "简短的中文条件名，例如 机型 MacBook Air M1", "phrases": ["商品标题里可能出现的写法", "..."], "exclude": ["出现即排除的写法"]}], "remove": ["要取消的条件名"]}
   phrases 里的写法用小写，任意一条命中即满足；同一 label 再次出现在 add 里表示替换该条件。
@@ -193,6 +195,10 @@ def normalize_conditions(raw: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(include_hidden, bool):
         raise ValueError("include_hidden 必须是布尔值")
 
+    only_available = raw.get("only_available", False)
+    if not isinstance(only_available, bool):
+        raise ValueError("only_available 必须是布尔值")
+
     keywords_raw = raw.get("keywords") or []
     specs_raw = raw.get("specs") or []
     if not isinstance(keywords_raw, list) or not isinstance(specs_raw, list):
@@ -206,6 +212,9 @@ def normalize_conditions(raw: dict[str, Any] | None) -> dict[str, Any]:
         "keywords": [_normalize_keyword(item) for item in keywords_raw][:MAX_KEYWORDS],
         "specs": [_normalize_spec(item) for item in specs_raw][:MAX_SPECS],
     }
+    # only_available 为 False 时不写进序列化结果，保持与既有 conditions 结构完全一致。
+    if only_available:
+        conditions["only_available"] = True
     _ensure_price_range(conditions)
     return conditions
 
@@ -304,6 +313,13 @@ def apply_delta(
         if not isinstance(delta["include_hidden"], bool):
             raise InvalidModelOutput("include_hidden 类型错误")
         next_conditions["include_hidden"] = delta["include_hidden"]
+    if "only_available" in delta:
+        if not isinstance(delta["only_available"], bool):
+            raise InvalidModelOutput("only_available 类型错误")
+        if delta["only_available"]:
+            next_conditions["only_available"] = True
+        else:
+            next_conditions.pop("only_available", None)
 
     if "keywords" in delta:
         next_conditions["keywords"] = _apply_list_delta(
@@ -426,6 +442,8 @@ def _clarification_response(conditions: dict[str, Any], clarification: str) -> d
         "page": 1,
         "limit": 0,
         "items": [],
+        "assistant_note": None,
+        "condition_diff": [],
     }
 
 
@@ -444,8 +462,23 @@ async def handle_chat(
     ``message`` 为空表示不调用模型，只按给定条件重新查询（翻页、切换排序）。
     需要澄清时返回 ``status = "needs_clarification"``，条件与上一轮一致。
     """
-    current = normalize_conditions(conditions)
+    previous = normalize_conditions(conditions)
+    current = previous
     text = (message or "").strip()
+
+    if text and _should_use_agent(ai_client):
+        from src.services.chat_agent.agent import run_agent_chat
+
+        task_names = await list_history_task_names()
+        return await run_agent_chat(
+            message=text,
+            conditions=previous,
+            task_names=task_names,
+            page=page,
+            limit=limit,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
 
     if text:
         task_names = await list_history_task_names()
@@ -477,6 +510,8 @@ async def handle_chat(
         "page": result["page"],
         "limit": result["limit"],
         "items": result["items"],
+        "assistant_note": None,
+        "condition_diff": compute_condition_diff(previous, current),
     }
 
 
@@ -608,8 +643,25 @@ async def stream_chat(
     → ``result``（与 ``handle_chat`` 的返回结构相同）。``message`` 为空时不调用
     模型，直接检索。出错时抛出 ``ResultChatError``，由接口转成 ``error`` 事件。
     """
-    current = normalize_conditions(conditions)
+    previous = normalize_conditions(conditions)
+    current = previous
     text = (message or "").strip()
+
+    if text and _should_use_agent(ai_client):
+        from src.services.chat_agent.agent import stream_agent_chat
+
+        task_names = await list_history_task_names()
+        async for event in stream_agent_chat(
+            message=text,
+            conditions=previous,
+            task_names=task_names,
+            page=page,
+            limit=limit,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        ):
+            yield event
+        return
 
     if text:
         yield _event("stage", {"stage": "interpreting"})
@@ -653,5 +705,43 @@ async def stream_chat(
             "page": result["page"],
             "limit": result["limit"],
             "items": result["items"],
+            "assistant_note": None,
+            "condition_diff": compute_condition_diff(previous, current),
         },
     )
+
+
+# ── PydanticAI 编排层路由 ───────────────────────────────────────────────
+#
+# 只有在「没有任何测试替身介入」时才把一轮对话交给 Agent：显式传入 ai_client、
+# 或 interpret_message / stream_interpret_message 被外部替换，都说明调用方要的是
+# 原有直连 AIClient 的行为，必须原样回退。
+_DEFAULT_INTERPRET_MESSAGE = interpret_message
+_DEFAULT_STREAM_INTERPRET_MESSAGE = stream_interpret_message
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _pydantic_ai_available() -> bool:
+    try:
+        import pydantic_ai  # noqa: F401
+    except Exception:  # 缺依赖或导入期报错都回退到旧链路
+        return False
+    return True
+
+
+def _should_use_agent(ai_client: AIClient | None) -> bool:
+    if ai_client is not None:
+        return False
+    if interpret_message is not _DEFAULT_INTERPRET_MESSAGE:
+        return False
+    if stream_interpret_message is not _DEFAULT_STREAM_INTERPRET_MESSAGE:
+        return False
+    if not _env_flag("CHAT_USE_PYDANTIC_AI", True):
+        return False
+    return _pydantic_ai_available()

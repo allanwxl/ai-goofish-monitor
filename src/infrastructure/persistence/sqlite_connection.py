@@ -77,6 +77,9 @@ SCHEMA_STATEMENTS = (
         status_source TEXT,
         status_raw_code INTEGER,
         delisted_streak INTEGER NOT NULL DEFAULT 0,
+        search_text TEXT,
+        memory_gb REAL,
+        storage_gb REAL,
         raw_json TEXT NOT NULL,
         UNIQUE(result_filename, link_unique_key)
     )
@@ -175,6 +178,51 @@ LISTING_STATUS_COLUMNS: tuple[tuple[str, str], ...] = (
     ("delisted_streak", "INTEGER NOT NULL DEFAULT 0"),
 )
 
+# 对话找商品用的检索列：规范化后的可检索文本，以及入库时预提取的容量。
+SEARCH_INDEX_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("search_text", "TEXT"),
+    ("memory_gb", "REAL"),
+    ("storage_gb", "REAL"),
+)
+
+SEARCH_INDEX_MIGRATION_KEY = "migration:result_items_search_index_v1"
+
+# FTS5 外部内容表：只索引标题和可检索文本，rowid 对应 result_items.id。
+# 触发器里统一用 coalesce，避免 title / search_text 为 NULL 时 'delete' 指令
+# 与索引里实际存的值对不上，导致旧条目删不掉。
+_FTS_STATEMENTS = (
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS result_items_fts USING fts5(
+        title,
+        search_text,
+        content='result_items',
+        content_rowid='id',
+        tokenize='unicode61'
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS result_items_fts_ai AFTER INSERT ON result_items BEGIN
+        INSERT INTO result_items_fts(rowid, title, search_text)
+        VALUES (new.id, coalesce(new.title, ''), coalesce(new.search_text, ''));
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS result_items_fts_ad AFTER DELETE ON result_items BEGIN
+        INSERT INTO result_items_fts(result_items_fts, rowid, title, search_text)
+        VALUES ('delete', old.id, coalesce(old.title, ''), coalesce(old.search_text, ''));
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS result_items_fts_au
+    AFTER UPDATE OF title, search_text ON result_items BEGIN
+        INSERT INTO result_items_fts(result_items_fts, rowid, title, search_text)
+        VALUES ('delete', old.id, coalesce(old.title, ''), coalesce(old.search_text, ''));
+        INSERT INTO result_items_fts(rowid, title, search_text)
+        VALUES (new.id, coalesce(new.title, ''), coalesce(new.search_text, ''));
+    END
+    """,
+)
+
 
 def get_database_path() -> str:
     return os.getenv("APP_DATABASE_FILE", DEFAULT_DATABASE_PATH)
@@ -209,6 +257,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
     _migrate_result_items_status(conn)
     _migrate_result_items_listing_status(conn)
     _migrate_result_items_value_score(conn)
+    _migrate_result_items_search_index(conn)
     conn.commit()
 
 
@@ -295,6 +344,99 @@ def _migrate_result_items_value_score(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_results_filename_value_score"
         " ON result_items(result_filename, value_score DESC)"
     )
+
+
+def _create_fts_index(conn: sqlite3.Connection) -> bool:
+    """建立 FTS5 虚表与同步触发器；运行环境没编译 FTS5 时静默降级。"""
+    for statement in _FTS_STATEMENTS:
+        try:
+            conn.execute(statement)
+        except (sqlite3.OperationalError, sqlite3.DatabaseError):
+            # 没编译 FTS5 的 SQLite 无法建立虚表，检索层会回退到纯 SQL + 原文核对。
+            return False
+    return True
+
+
+def _rebuild_fts_index(conn: sqlite3.Connection) -> None:
+    try:
+        conn.execute("INSERT INTO result_items_fts(result_items_fts) VALUES('rebuild')")
+    except (sqlite3.OperationalError, sqlite3.DatabaseError):
+        # 索引重建失败不影响主流程：检索层还有 Python 侧的精确核对兜底。
+        pass
+
+
+def _backfill_search_columns(conn: sqlite3.Connection) -> None:
+    """从 raw_json 算出检索列，补齐存量记录。"""
+    # 局部导入：product_search_fields 只依赖关键词规则引擎，不会形成循环引用。
+    from src.services.product_search_fields import build_search_fields
+
+    rows = conn.execute(
+        "SELECT id, raw_json FROM result_items"
+        " WHERE search_text IS NULL OR memory_gb IS NULL OR storage_gb IS NULL"
+    ).fetchall()
+    updates: list[tuple[str, float | None, float | None, int]] = []
+    for record_row in rows:
+        try:
+            record = json.loads(record_row[1])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        fields = build_search_fields(record.get("商品信息") or {})
+        updates.append(
+            (fields["search_text"], fields["memory_gb"], fields["storage_gb"], record_row[0])
+        )
+    if updates:
+        conn.executemany(
+            "UPDATE result_items SET search_text = ?, memory_gb = ?, storage_gb = ? WHERE id = ?",
+            updates,
+        )
+
+    # 标题为 NULL 时 FTS5 触发器的 'delete' 指令对不上索引里的值，先补成空串。
+    conn.execute("UPDATE result_items SET title = '' WHERE title IS NULL")
+
+
+def _migrate_result_items_search_index(conn: sqlite3.Connection) -> None:
+    """为对话找商品补齐检索列、FTS5 索引，并回填存量记录。
+
+    列、复合索引和 FTS5 结构每次启动都会检查并补齐（与 listing_status 迁移同一
+    思路：只跑一次就打标记的话，后续新增的字段永远补不上）；存量数据的回填只在
+    标记缺失时执行一次。
+
+    回填必须排在建 FTS5 **之前**：存量行还不在索引里，这时触发器的 'delete'
+    指令找不到对应条目，SQLite 会直接报 "database disk image is malformed"。
+    """
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(result_items)").fetchall()]
+    for column_name, column_ddl in SEARCH_INDEX_COLUMNS:
+        if column_name not in cols:
+            conn.execute(
+                f"ALTER TABLE result_items ADD COLUMN {column_name} {column_ddl}"
+            )
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_results_chat_filter"
+        " ON result_items(task_name, status, listing_status, price)"
+    )
+
+    needs_backfill = (
+        conn.execute(
+            "SELECT value FROM app_metadata WHERE key = ?",
+            (SEARCH_INDEX_MIGRATION_KEY,),
+        ).fetchone()
+        is None
+    )
+    if needs_backfill:
+        _backfill_search_columns(conn)
+
+    fts_ready = _create_fts_index(conn)
+    if fts_ready and needs_backfill:
+        _rebuild_fts_index(conn)
+
+    if needs_backfill:
+        conn.execute(
+            "INSERT OR REPLACE INTO app_metadata(key, value) VALUES (?, 'done')",
+            (SEARCH_INDEX_MIGRATION_KEY,),
+        )
 
 
 @contextmanager

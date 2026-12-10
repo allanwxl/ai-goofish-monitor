@@ -3,7 +3,8 @@
 
 对话找商品的数据层，检索分两步：
 
-1. SQL 先按任务名、价格区间和可见性缩小范围；
+1. SQL 先按任务名、价格区间、可见性和在售状态缩小范围，命中关键词时再用
+   FTS5 把候选压到更小；
 2. 再从**商品自身的字段**里核对机型关键词与内存 / 硬盘容量，并留下命中的原文。
 
 规格证据只取「商品信息」里的文本。任务关键词、卖家在售的其他商品、AI 分析结论
@@ -11,29 +12,39 @@
 
 可见性与结果页使用同一套规则（手动隐藏 / 过期 / 黑名单关键词），这里直接复用
 ``result_storage_service`` 里的判定，避免两个入口对「隐藏」的理解出现分歧。
+
+FTS5 只是**加速**：它只负责把候选范围缩小，命中与否仍由 ``keyword_evidence`` /
+``spec_evidence`` 在原文上精确核对。运行环境没编译 FTS5 时自动退回纯 SQL 路径。
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
-import re
 import sqlite3
+from datetime import datetime, timedelta
 from typing import Any
 
 from src.infrastructure.persistence.sqlite_connection import (
     get_database_path,
     sqlite_connection,
 )
-from src.keyword_rule_engine import normalize_text
+from src.services.product_search_fields import (
+    SPEC_KINDS,
+    fts_phrase,
+    keyword_evidence,
+    product_text_fields,
+    spec_evidence,
+    spec_label,
+)
 from src.services.result_storage_service import (
     _decorate_record_visibility,
     _load_blacklist_keywords_from_conn,
 )
 
 
-# 支持核对的规格类型，以及面向用户的名称。
-SPEC_KINDS = {"memory": "内存", "storage": "硬盘"}
+# 规格列与条件类别的对应关系，用于 SQL 阶段的容量预筛。
+_SPEC_COLUMNS = {"memory": "memory_gb", "storage": "storage_gb"}
 
 DEFAULT_SORT_BY = "price"
 DEFAULT_SORT_ORDER = "asc"
@@ -44,245 +55,22 @@ SORT_OPTIONS = {
     ("crawl_time", "desc"): "crawl_time DESC, id DESC",
 }
 
-# 商品信息里不参与规格核对的字段：链接、图片、ID、卖家昵称都不是商品描述。
-_SKIPPED_PRODUCT_KEYS = re.compile(r"链接|图片|ID$")
+# 已售 / 已下架的商品在「仅看在售」下不计入；unknown 无法确认，保留。
+_UNAVAILABLE_LISTING_STATUSES = ("sold", "delisted")
 
-# 容量写法：16GB / 16G / 1T / 1TB。前面不能紧跟字母数字，避免切到型号串。
-_CAPACITY_PATTERN = re.compile(
-    r"(?<![a-z0-9.])(?P<value>\d{1,5}(?:\.\d+)?)\s*(?P<unit>tb|t|gb|g)(?![a-z])",
-    re.IGNORECASE,
-)
-
-# 「16+512G」「16GB+512GB」这类内存 + 硬盘的合并写法。
-_COMBINED_CAPACITY_PATTERN = re.compile(
-    r"(?<![a-z0-9.])(?P<first>\d{1,5})\s*(?:gb|g)?\s*\+\s*"
-    r"(?P<second>\d{1,5})\s*(?P<unit>tb|t|gb|g)?(?![a-z])",
-    re.IGNORECASE,
-)
-
-# 容量前面的限定词：说明这个数字不是机器当前的配置。
-_UPGRADE_MARKER_PATTERN = re.compile(
-    r"可升级|可扩容|可扩展|升级到|升级至|扩容到|扩容至|扩展到|扩展至|"
-    r"最大支持|最高支持|最多支持|支持扩展|支持升级"
-)
-
-# 规格类别词，长词在前，保证「运行内存」不会被当成普通的「内存」截断。
-_CATEGORY_WORD_PATTERN = re.compile(
-    r"(?P<memory>运行内存|统一内存|内存|运存)"
-    r"|(?P<storage>硬盘|存储|固态|磁盘|闪存)"
-    r"|(?P<ascii>(?<![a-z0-9])(?:ram|rom|ssd)(?![a-z0-9]))",
-    re.IGNORECASE,
-)
-_ASCII_CATEGORY_KINDS = {"ram": "memory", "rom": "storage", "ssd": "storage"}
-
-# 类别词与容量数字之间允许出现的连接符。
-_CONNECTOR_PATTERN = re.compile(r"[\s:：\-—为的]*")
-
-# 容量与类别词之间允许的最大距离（字符）。
-_CATEGORY_LOOKBEHIND = 10
-_CATEGORY_LOOKAHEAD = 8
-# 命中原文前后各保留的字符数。
-_EVIDENCE_CONTEXT = 10
-
-# 纯英数字短语按完整词匹配，和关键词规则引擎一致，避免「m1」命中「m1a」。
-_ASCII_PHRASE_PATTERN = re.compile(r"^[a-z0-9 ]+$")
-
-# 单个容量数字的合理上限（GB），超过的不当作容量。
-_MAX_CAPACITY_GB = 102400
+# 价格概览优先看近 30 天的抓取快照。
+PRICE_OVERVIEW_DAYS = 30
 
 
 class HistorySearchError(RuntimeError):
     """历史商品库无法读取。"""
 
 
-# ── 商品自身的文本 ──────────────────────────────────────────────────────
-
-
-def _product_text_fields(product: dict) -> list[tuple[str, str, str]]:
-    """取出商品信息里可用于核对的文本字段，返回 (字段名, 原文, 规范化文本)。"""
-    fields: list[tuple[str, str, str]] = []
-    for key, value in (product or {}).items():
-        if not isinstance(key, str) or _SKIPPED_PRODUCT_KEYS.search(key):
-            continue
-        if key == "卖家昵称":
-            continue
-        if isinstance(value, str):
-            text = value
-        elif isinstance(value, list):
-            text = " ".join(str(item) for item in value if isinstance(item, str))
-        else:
-            continue
-        normalized = normalize_text(text)
-        if normalized:
-            fields.append((key, text, normalized))
-    return fields
-
-
-def _phrase_pattern(phrase: str) -> re.Pattern[str]:
-    # 统一忽略大小写：判断用规范化文本，截取证据时回到原文。
-    if _ASCII_PHRASE_PATTERN.fullmatch(phrase):
-        # 英数字短语按完整词匹配，并允许中间出现任意空白。
-        tokens = r"\s+".join(re.escape(token) for token in phrase.split())
-        return re.compile(rf"(?<![a-z0-9]){tokens}(?![a-z0-9])", re.IGNORECASE)
-    return re.compile(re.escape(phrase), re.IGNORECASE)
-
-
-def _snippet(text: str, start: int, end: int) -> str:
-    """截取命中位置附近的原文，作为可追溯的证据。"""
-    left = max(0, start - _EVIDENCE_CONTEXT)
-    right = min(len(text), end + _EVIDENCE_CONTEXT)
-    return text[left:right].strip(" \t\r\n,，;；|")
-
-
-def _snippet_around(text: str, match: re.Match[str]) -> str:
-    return _snippet(text, match.start(), match.end())
-
-
-# ── 容量证据 ────────────────────────────────────────────────────────────
-
-
-def _to_gb(value: float, unit: str) -> float:
-    return value * 1024 if unit.lower().startswith("t") else value
-
-
-def _category_kind(match: re.Match[str]) -> str:
-    if match.lastgroup == "ascii":
-        return _ASCII_CATEGORY_KINDS[match.group(0).lower()]
-    return match.lastgroup
-
-
-def _nearest_category(
-    text: str,
-    start: int,
-    end: int,
-    prev_end: int,
-    next_start: int,
-) -> str | None:
-    """判断一个容量数字描述的是内存还是硬盘。
-
-    只在「上一个容量到这一个容量」以及「这一个容量到下一个容量」的间隙里找
-    类别词，取离得最近的那个。这样「M1 16G 256G SSD」里的 16G 不会被后面
-    属于 256G 的 SSD 拉过去。
-    """
-    before = text[max(prev_end, start - _CATEGORY_LOOKBEHIND):start]
-    after = text[end:min(next_start, end + _CATEGORY_LOOKAHEAD)]
-    has_prev = prev_end < start and start - prev_end <= _CATEGORY_LOOKBEHIND
-
-    best: tuple[int, str] | None = None
-    for match in _CATEGORY_WORD_PATTERN.finditer(before):
-        # 紧跟在上一个容量后面的类别词属于上一个容量（「8GB 内存 512GB」里的
-        # 「内存」说的是 8GB）。
-        if has_prev and match.start() == 0:
-            continue
-        # 类别词和数字之间只允许空白或冒号之类的连接符；隔着「/」等分隔符的
-        # 类别词不算（如「16g内存/512g」里的「内存」）。
-        if not _CONNECTOR_PATTERN.fullmatch(before[match.end():]):
-            continue
-        distance = len(before) - match.end()
-        if best is None or distance < best[0]:
-            best = (distance, _category_kind(match))
-    for match in _CATEGORY_WORD_PATTERN.finditer(after):
-        if not _CONNECTOR_PATTERN.fullmatch(after[:match.start()]):
-            continue
-        distance = match.start()
-        # 距离相同时优先取数字后面的类别词（「8GB 内存 512GB 硬盘」）。
-        if best is None or distance <= best[0]:
-            best = (distance, _category_kind(match))
-    return best[1] if best else None
-
-
-def _capacity_mentions(text: str) -> list[dict]:
-    """找出文本里所有能确认类别的容量描述。
-
-    每一项包含 kind（memory / storage）、value（GB）和 evidence（原文片段）。
-    没有类别词的裸容量、「可升级至 16GB」这类非当前配置都不返回。
-    """
-    mentions: list[dict] = []
-    combined_spans: list[tuple[int, int]] = []
-
-    for match in _COMBINED_CAPACITY_PATTERN.finditer(text):
-        first = float(match.group("first"))
-        second = _to_gb(float(match.group("second")), match.group("unit") or "g")
-        before = text[max(0, match.start() - _CATEGORY_LOOKBEHIND):match.start()]
-        # 「16+512」约定俗成是内存 + 硬盘；前面已经写了类别的（如「硬盘 1T+512G」）
-        # 不按这个约定理解。内存不会到 64GB 以上这个量级，硬盘也不会比内存小。
-        is_memory_plus_storage = (
-            first <= 64
-            and second > first
-            and second <= _MAX_CAPACITY_GB
-            and not _UPGRADE_MARKER_PATTERN.search(before)
-            and not _CATEGORY_WORD_PATTERN.search(before)
-        )
-        if not is_memory_plus_storage:
-            continue
-        combined_spans.append((match.start(), match.end()))
-        evidence = _snippet(text, match.start(), match.end())
-        mentions.append({"kind": "memory", "value": first, "evidence": evidence})
-        mentions.append({"kind": "storage", "value": second, "evidence": evidence})
-
-    matches = list(_CAPACITY_PATTERN.finditer(text))
-    for index, match in enumerate(matches):
-        if any(start <= match.start() < end for start, end in combined_spans):
-            continue
-        before = text[max(0, match.start() - _CATEGORY_LOOKBEHIND):match.start()]
-        if _UPGRADE_MARKER_PATTERN.search(before):
-            continue
-        value = _to_gb(float(match.group("value")), match.group("unit"))
-        if value > _MAX_CAPACITY_GB:
-            continue
-        prev_end = matches[index - 1].end() if index else 0
-        next_start = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        kind = _nearest_category(text, match.start(), match.end(), prev_end, next_start)
-        if kind is None:
-            continue
-        mentions.append(
-            {
-                "kind": kind,
-                "value": value,
-                "evidence": _snippet(text, match.start(), match.end()),
-            }
-        )
-    return mentions
-
-
-def _spec_label(spec: dict) -> str:
-    value = float(spec["value"])
-    text = str(int(value)) if value.is_integer() else str(value)
-    return f"{SPEC_KINDS.get(spec['kind'], spec['kind'])} {text}GB"
-
-
-def _spec_evidence(fields: list[tuple[str, str, str]], spec: dict) -> dict | None:
-    """核对一项容量要求；能确认时返回证据，否则返回 None。"""
-    wanted = float(spec["value"])
-    for field_name, original, normalized in fields:
-        for mention in _capacity_mentions(normalized):
-            if mention["kind"] == spec["kind"] and abs(mention["value"] - wanted) < 0.5:
-                # 回到原文截取片段，保留原始大小写。
-                original_match = re.search(re.escape(mention["evidence"]), original, re.IGNORECASE)
-                text = _snippet_around(original, original_match) if original_match else mention["evidence"]
-                return {"condition": _spec_label(spec), "field": field_name, "text": text}
-    return None
-
-
-def _keyword_evidence(fields: list[tuple[str, str, str]], keyword: dict) -> dict | None:
-    """核对一项关键词要求：任一候选写法命中，且没有被排除的写法。"""
-    for phrase in keyword.get("exclude") or []:
-        pattern = _phrase_pattern(phrase)
-        if any(pattern.search(normalized) for _, _, normalized in fields):
-            return None
-    for phrase in keyword.get("phrases") or []:
-        pattern = _phrase_pattern(phrase)
-        for field_name, original, normalized in fields:
-            # 先在规范化文本上判断命中，再回到原文里截取片段，保留原始大小写。
-            if pattern.search(normalized):
-                original_match = pattern.search(original)
-                if original_match:
-                    return {
-                        "condition": keyword["label"],
-                        "field": field_name,
-                        "text": _snippet_around(original, original_match),
-                    }
-    return None
+# 保留原来的私有命名，外部若按旧名字引用不会断。
+_product_text_fields = product_text_fields
+_keyword_evidence = keyword_evidence
+_spec_evidence = spec_evidence
+_spec_label = spec_label
 
 
 # ── 条件描述 ────────────────────────────────────────────────────────────
@@ -307,25 +95,79 @@ def _price_labels(conditions: dict) -> list[str]:
 
 def describe_conditions(conditions: dict) -> list[str]:
     """把检索条件转成给用户看的文字列表。"""
-    labels: list[str] = []
+    return list(condition_groups(conditions).values())
+
+
+def condition_groups(conditions: dict) -> dict[str, str]:
+    """按「条件类别」归一化，返回 ``{分组键: 展示文字}``。
+
+    同一个类别只有一条文字，这样前后两轮对比时「价格 ≤ 3000 元 → 价格 ≤ 3500 元」
+    能识别成一次更新，而不是一删一加。
+    """
+    groups: dict[str, str] = {}
     if conditions.get("task_name"):
-        labels.append(f"任务：{conditions['task_name']}")
-    labels.extend(_price_labels(conditions))
+        groups["task"] = f"任务：{conditions['task_name']}"
+    price_labels = _price_labels(conditions)
+    if price_labels:
+        groups["price"] = price_labels[0]
     for spec in conditions.get("specs") or []:
-        if spec.get("kind") in SPEC_KINDS and spec.get("value") is not None:
-            labels.append(_spec_label(spec))
+        kind = spec.get("kind")
+        if kind in SPEC_KINDS and spec.get("value") is not None:
+            groups[f"spec:{kind}"] = spec_label(spec)
     for keyword in conditions.get("keywords") or []:
         if keyword.get("label"):
-            labels.append(keyword["label"])
+            groups[f"keyword:{str(keyword['label']).lower()}"] = keyword["label"]
     if conditions.get("include_hidden"):
-        labels.append("包含隐藏商品")
-    return labels
+        groups["hidden"] = "包含隐藏商品"
+    if conditions.get("only_available"):
+        groups["available"] = "仅看在售"
+    return groups
 
 
 # ── 查询 ────────────────────────────────────────────────────────────────
 
 
-def _build_sql(conditions: dict, sort_by: str, sort_order: str) -> tuple[str, list]:
+def _single_spec_value(conditions: dict, kind: str) -> float | None:
+    """同一类别只指定了一个容量时返回它；多个不同取值时不做 SQL 预筛。"""
+    values = {
+        round(float(spec["value"]), 3)
+        for spec in conditions.get("specs") or []
+        if spec.get("kind") == kind and spec.get("value") is not None
+    }
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def _build_fts_query(conditions: dict) -> str | None:
+    """把关键词条件转成 FTS5 MATCH 表达式；没有可用短语时返回 None。
+
+    只收窄候选，不负责排除：``exclude`` 写法仍由 Python 侧核对，
+    短语写法也仍要回到原文截取证据。
+    """
+    groups: list[str] = []
+    for keyword in conditions.get("keywords") or []:
+        phrases = [fts_phrase(phrase) for phrase in keyword.get("phrases") or []]
+        usable = [phrase for phrase in phrases if phrase]
+        if usable:
+            groups.append("(" + " OR ".join(usable) + ")")
+    if not groups:
+        return None
+    return " AND ".join(groups)
+
+
+def _fts_ready(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'result_items_fts'"
+    ).fetchone()
+    return row is not None
+
+
+def _build_sql(
+    conditions: dict,
+    sort_by: str,
+    sort_order: str,
+    *,
+    fts_ready: bool = False,
+) -> tuple[str, list]:
     clauses: list[str] = []
     params: list = []
 
@@ -341,12 +183,32 @@ def _build_sql(conditions: dict, sort_by: str, sort_order: str) -> tuple[str, li
         params.append(float(conditions["min_price"]))
     if not conditions.get("include_hidden"):
         clauses.append("status = 'active'")
+    if conditions.get("only_available"):
+        placeholders = ", ".join("?" for _ in _UNAVAILABLE_LISTING_STATUSES)
+        clauses.append(f"listing_status NOT IN ({placeholders})")
+        params.extend(_UNAVAILABLE_LISTING_STATUSES)
+
+    # 容量预筛：入库时无法确认（多配置 / 没写明）的记录 memory_gb 为 NULL，
+    # 这里放行给 Python 用原文二次核对，只提前筛掉明确不符的记录。
+    for kind, column in _SPEC_COLUMNS.items():
+        wanted = _single_spec_value(conditions, kind)
+        if wanted is not None:
+            clauses.append(f"({column} IS NULL OR ABS({column} - ?) < 0.5)")
+            params.append(wanted)
+
+    if fts_ready:
+        fts_query = _build_fts_query(conditions)
+        if fts_query:
+            clauses.append(
+                "id IN (SELECT rowid FROM result_items_fts WHERE result_items_fts MATCH ?)"
+            )
+            params.append(fts_query)
 
     order = SORT_OPTIONS.get((sort_by, sort_order), SORT_OPTIONS[(DEFAULT_SORT_BY, DEFAULT_SORT_ORDER)])
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     sql = (
         "SELECT id, result_filename, task_name, crawl_time, price, price_display, "
-        "item_id, title, link, status, raw_json "
+        "item_id, title, link, status, listing_status, is_recommended, raw_json "
         f"FROM result_items {where} ORDER BY {order}"
     )
     return sql, params
@@ -381,6 +243,8 @@ def _build_item(row, product: dict, decorated: dict, evidence: list[dict]) -> di
         "seller_nickname": str(product.get("卖家昵称") or ""),
         "is_hidden": decorated.get("_effective_hidden") is True,
         "hidden_reason": decorated.get("_hidden_reason"),
+        "listing_status": str(row["listing_status"] or "unknown"),
+        "is_recommended": bool(row["is_recommended"]),
         "evidence": evidence,
     }
 
@@ -395,7 +259,6 @@ def _search_sync(
     if not os.path.exists(get_database_path()):
         return {"total_items": 0, "items": [], "page": page, "limit": limit}
 
-    sql, params = _build_sql(conditions, sort_by, sort_order)
     include_hidden = bool(conditions.get("include_hidden"))
     specs = [spec for spec in conditions.get("specs") or [] if spec.get("kind") in SPEC_KINDS]
     keywords = [item for item in conditions.get("keywords") or [] if item.get("phrases")]
@@ -407,6 +270,7 @@ def _search_sync(
 
     try:
         with sqlite_connection(read_only=True) as conn:
+            sql, params = _build_sql(conditions, sort_by, sort_order, fts_ready=_fts_ready(conn))
             rows = conn.execute(sql, tuple(params)).fetchall()
             for row in rows:
                 filename = str(row["result_filename"])
@@ -427,12 +291,12 @@ def _search_sync(
                     continue
 
                 product = record.get("商品信息") or {}
-                fields = _product_text_fields(product)
+                fields = product_text_fields(product)
 
-                keyword_hits = [_keyword_evidence(fields, keyword) for keyword in keywords]
+                keyword_hits = [keyword_evidence(fields, keyword) for keyword in keywords]
                 if any(hit is None for hit in keyword_hits):
                     continue
-                spec_hits = [_spec_evidence(fields, spec) for spec in specs]
+                spec_hits = [spec_evidence(fields, spec) for spec in specs]
                 if any(hit is None for hit in spec_hits):
                     continue
 
@@ -502,3 +366,80 @@ async def search_history_items(
         sort_by,
         sort_order,
     )
+
+
+# ── 价格概览 ────────────────────────────────────────────────────────────
+
+
+def _price_stats(prices: list[float], source: str) -> dict:
+    if not prices:
+        return {
+            "count": 0,
+            "min_price": None,
+            "max_price": None,
+            "median_price": None,
+            "avg_price": None,
+            "source": source,
+        }
+    ordered = sorted(prices)
+    middle = len(ordered) // 2
+    median = (
+        ordered[middle]
+        if len(ordered) % 2
+        else (ordered[middle - 1] + ordered[middle]) / 2
+    )
+    return {
+        "count": len(ordered),
+        "min_price": round(ordered[0], 2),
+        "max_price": round(ordered[-1], 2),
+        "median_price": round(median, 2),
+        "avg_price": round(sum(ordered) / len(ordered), 2),
+        "source": source,
+    }
+
+
+def _price_overview_sync(task_name: str | None) -> dict:
+    if not os.path.exists(get_database_path()):
+        return _price_stats([], "none")
+
+    cutoff = (datetime.now() - timedelta(days=PRICE_OVERVIEW_DAYS)).isoformat(timespec="seconds")
+    try:
+        with sqlite_connection(read_only=True) as conn:
+            snapshot_sql = "SELECT price FROM price_snapshots WHERE snapshot_time >= ?"
+            snapshot_params: list = [cutoff]
+            if task_name:
+                snapshot_sql += " AND task_name = ? COLLATE NOCASE"
+                snapshot_params.append(task_name)
+            prices = [
+                float(row["price"])
+                for row in conn.execute(snapshot_sql, tuple(snapshot_params)).fetchall()
+                if row["price"] is not None
+            ]
+            if prices:
+                return _price_stats(prices, "price_snapshots")
+
+            # 没有近期快照时退回当前在售记录，至少能给出量级参考。
+            item_sql = (
+                "SELECT price FROM result_items"
+                " WHERE status = 'active' AND price IS NOT NULL"
+            )
+            item_params: list = []
+            if task_name:
+                item_sql += " AND task_name = ? COLLATE NOCASE"
+                item_params.append(task_name)
+            prices = [
+                float(row["price"])
+                for row in conn.execute(item_sql, tuple(item_params)).fetchall()
+                if row["price"] is not None
+            ]
+            return _price_stats(prices, "result_items")
+    except sqlite3.Error as exc:
+        raise HistorySearchError(f"读取历史商品库失败: {exc}") from exc
+
+
+async def get_price_overview(task_name: str | None = None) -> dict:
+    """近期价格统计，供「这类东西大概什么价位」这类问题使用。
+
+    优先用 ``price_snapshots`` 近 30 天的抓取快照；没有快照时退回当前在售记录。
+    """
+    return await asyncio.to_thread(_price_overview_sync, task_name)
