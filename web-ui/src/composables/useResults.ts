@@ -28,6 +28,7 @@ export function useResults() {
   let readyTimer: ReturnType<typeof setTimeout> | null = null
   
   const STORAGE_KEY_FILTERS = 'resultFilters'
+  const STORAGE_KEY_LISTING_STATUS_MIGRATED = 'resultFiltersListingStatusActiveV1'
 
   function loadPersistedFilters(): Required<Omit<GetResultContentParams, 'page' | 'limit'>> {
     const defaults: Required<Omit<GetResultContentParams, 'page' | 'limit'>> = {
@@ -35,13 +36,23 @@ export function useResults() {
       ai_recommended_only: false,
       keyword_recommended_only: false,
       include_hidden: false,
-      listing_status: [],
+      listing_status: ['active'],
       sort_by: 'crawl_time',
       sort_order: 'desc',
     }
     try {
       const saved = localStorage.getItem(STORAGE_KEY_FILTERS)
-      if (saved) return { ...defaults, ...JSON.parse(saved) }
+      if (saved) {
+        const parsed = JSON.parse(saved)
+        // 旧版本默认把 listing_status 存成空数组（展示全部），迁移一次到新的默认值“在售”
+        if (!localStorage.getItem(STORAGE_KEY_LISTING_STATUS_MIGRATED)) {
+          localStorage.setItem(STORAGE_KEY_LISTING_STATUS_MIGRATED, '1')
+          if (Array.isArray(parsed.listing_status) && parsed.listing_status.length === 0) {
+            delete parsed.listing_status
+          }
+        }
+        return { ...defaults, ...parsed }
+      }
     } catch { /* ignore */ }
     return defaults
   }
