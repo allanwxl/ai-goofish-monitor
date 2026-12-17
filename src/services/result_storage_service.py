@@ -215,6 +215,20 @@ def _save_result_record_sync(record: dict, keyword: str) -> bool:
     value_score = parse_value_score(analysis.get("value_score"))
     search_fields = build_search_fields(item)
 
+    # 新商品入库时的初始在售状态（抓详情时顺带判定，避免一律 unknown 等巡检）
+    initial_status = record.get("_listing_status")
+    if not isinstance(initial_status, dict):
+        initial_status = {}
+    listing_status = str(initial_status.get("status") or "unknown")
+    status_checked_at = initial_status.get("checked_at")
+    status_source = initial_status.get("source")
+    status_raw_code = initial_status.get("raw_code")
+    raw_record = {
+        key: value
+        for key, value in record.items()
+        if not str(key).startswith("_")
+    }
+
     with sqlite_connection() as conn:
         conn.execute(
             """
@@ -222,8 +236,9 @@ def _save_result_record_sync(record: dict, keyword: str) -> bool:
                 result_filename, keyword, task_name, crawl_time, publish_time, price,
                 price_display, item_id, title, link, link_unique_key, seller_nickname,
                 is_recommended, analysis_source, keyword_hit_count, value_score,
-                search_text, memory_gb, storage_gb, raw_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                search_text, memory_gb, storage_gb, raw_json,
+                listing_status, status_checked_at, status_source, status_raw_code
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 build_result_filename(keyword),
@@ -245,7 +260,11 @@ def _save_result_record_sync(record: dict, keyword: str) -> bool:
                 search_fields["search_text"],
                 search_fields["memory_gb"],
                 search_fields["storage_gb"],
-                json.dumps(record, ensure_ascii=False),
+                json.dumps(raw_record, ensure_ascii=False),
+                listing_status,
+                status_checked_at,
+                status_source,
+                status_raw_code,
             ),
         )
         conn.commit()

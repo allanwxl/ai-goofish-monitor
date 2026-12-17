@@ -33,7 +33,7 @@ from __future__ import annotations
 import json
 import os
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from statistics import median
 from typing import Any, Dict, Optional
@@ -65,6 +65,7 @@ VALID_LISTING_STATUSES = {
 SOURCE_DETAIL_API = "detail_api"
 SOURCE_MISSING_DETAIL = "missing_detail"
 SOURCE_SELLER_LIST = "seller_list"
+SOURCE_PAGE_TEXT = "page_text"
 SOURCE_ERROR = "error"
 
 # 成交价来源
@@ -110,6 +111,9 @@ class ListingStatusInfo:
     note: str = ""
     # False = 探测失败（接口级失败 / 响应体商品不符），调用方**不得改业务状态**
     probe_ok: bool = True
+    # 多来源证据（仅用于取证与排查；未采用时为空字符串）
+    seller_list_status: str = ""
+    page_text_status: str = ""
 
 
 def _env_int(name: str, default: int) -> int:
@@ -287,6 +291,139 @@ def parse_listing_status(
         sold_price_display=sold_price_display,
         source=SOURCE_DETAIL_API,
         note=f"itemStatus={raw_code}, soldCnt={sold_cnt}",
+    )
+
+
+# 详情页可见文案里的状态关键词。仅作正向证据（明确看到才算数），
+# 在售不从文案反推——推荐位里也可能出现其它商品的「已售出」。
+_PAGE_DELISTED_KEYWORDS = (
+    "宝贝已下架",
+    "商品已下架",
+    "该宝贝已下架",
+    "宝贝不存在",
+    "商品不存在",
+    "该商品已下架",
+    "很遗憾，宝贝已下架",
+    "已被删除",
+    "商品已删除",
+    "宝贝已失效",
+)
+_PAGE_SOLD_KEYWORDS = (
+    "已售出",
+    "已卖出",
+    "已经卖出",
+    "卖掉了",
+)
+
+
+def extract_page_status_text(text: str) -> Optional[str]:
+    """从详情页可见文案里提取明确的状态证据；没有明确关键词返回 None。
+
+    返回 ``delisted`` / ``sold`` / ``None``。识别顺序：下架优先于已售。
+    """
+    content = str(text or "")
+    if not content:
+        return None
+    for keyword in _PAGE_DELISTED_KEYWORDS:
+        if keyword in content:
+            return LISTING_STATUS_DELISTED
+    for keyword in _PAGE_SOLD_KEYWORDS:
+        if keyword in content:
+            return LISTING_STATUS_SOLD
+    return None
+
+
+def classify_listing_status(
+    detail_json: dict,
+    expected_item_id: Optional[str] = None,
+    *,
+    seller_list_status: str = "",
+    seller_list_complete: bool = False,
+    page_text: str = "",
+) -> ListingStatusInfo:
+    """多来源证据判定商品在售状态。
+
+    证据来源与优先级（越具体越优先，冲突时高优先级胜出并记录在 note 里）：
+
+    1. **卖家商品列表**（``seller_list_status`` = ``sold`` / ``active`` / ``absent``）：
+       只有列表完整扫完才接受 ``absent``。列表是卖家当下的真实在售/已售分组，
+       能覆盖详情接口里可能滞后的 ``itemStatus=0``（这正是「已售/已下架还显示
+       在售」的根因）。
+    2. **详情接口 ``itemDO`` 缺失**（接口明确成功但商品体为空）→ 已下架。
+    3. **详情页可见文案**：明确「已下架/不存在」→ 已下架；明确「已售出」→ 已售。
+    4. **详情接口 ``itemStatus`` 码表**（已校准的码值）。
+    5. 证据矛盾或只有未校准的码 → ``unknown``（绝不猜）。
+
+    探测失败（``probe_ok=False``）原样返回，调用方不得改业务状态。
+    """
+    detail = parse_listing_status(detail_json, expected_item_id=expected_item_id)
+    if not detail.probe_ok:
+        return detail
+
+    seller_status = str(seller_list_status or "").strip().lower()
+    if seller_status not in {
+        LISTING_STATUS_SOLD,
+        LISTING_STATUS_ACTIVE,
+        "absent",
+    }:
+        seller_status = ""
+    if seller_status == "absent" and not seller_list_complete:
+        seller_status = ""
+
+    page_status = extract_page_status_text(page_text) if page_text else None
+
+    chosen_status = LISTING_STATUS_UNKNOWN
+    chosen_source = detail.source
+    chosen_note = detail.note
+
+    if seller_status == LISTING_STATUS_SOLD:
+        chosen_status = LISTING_STATUS_SOLD
+        chosen_source = SOURCE_SELLER_LIST
+        chosen_note = "seller_list=sold"
+    elif seller_status == LISTING_STATUS_ACTIVE:
+        chosen_status = LISTING_STATUS_ACTIVE
+        chosen_source = SOURCE_SELLER_LIST
+        chosen_note = "seller_list=active"
+    elif seller_status == "absent":
+        chosen_status = LISTING_STATUS_DELISTED
+        chosen_source = SOURCE_SELLER_LIST
+        chosen_note = "seller_list=absent(complete)"
+    elif detail.status == LISTING_STATUS_DELISTED:
+        chosen_status = LISTING_STATUS_DELISTED
+        chosen_source = detail.source
+    elif page_status == LISTING_STATUS_DELISTED:
+        chosen_status = LISTING_STATUS_DELISTED
+        chosen_source = SOURCE_PAGE_TEXT
+    elif page_status == LISTING_STATUS_SOLD:
+        chosen_status = LISTING_STATUS_SOLD
+        chosen_source = SOURCE_PAGE_TEXT
+    elif detail.status in {LISTING_STATUS_ACTIVE, LISTING_STATUS_SOLD}:
+        chosen_status = detail.status
+        chosen_source = detail.source
+    else:
+        chosen_status = LISTING_STATUS_UNKNOWN
+        chosen_source = detail.source
+
+    # 证据冲突留痕：例如详情码说在售、卖家列表说已售
+    conflict_note = ""
+    if (
+        detail.status != LISTING_STATUS_UNKNOWN
+        and chosen_status != LISTING_STATUS_UNKNOWN
+        and detail.status != chosen_status
+    ):
+        conflict_note = f"证据冲突: detail={detail.status}, 结论={chosen_status}({chosen_source})"
+
+    note = chosen_note
+    if conflict_note:
+        note = f"{note}; {conflict_note}" if note else conflict_note
+
+    return replace(
+        detail,
+        status=chosen_status,
+        source=chosen_source,
+        note=note,
+        seller_list_status=seller_status,
+        page_text_status=page_status or "",
     )
 
 

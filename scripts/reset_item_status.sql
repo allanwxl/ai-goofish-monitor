@@ -6,7 +6,9 @@
 --   而 soldPrice 在**在售商品上恒有值**（它就是当前售价），导致所有被复核到的
 --   商品都被误判成「已售」，成交价列与成交价曲线全部是挂牌价冒充的假数据。
 --
---   新版判定只认 itemStatus 码表（见 src/services/item_status_service.py）。
+--   新版判定以 itemStatus 码表为基础，并交叉验证卖家商品列表
+--   （在售 / 已售出分组）与详情页文案（见 src/services/item_status_service.py）。
+--   校准工具：python scripts/item_status_audit.py --keyword "..." --limit 20
 --
 -- 执行前请先备份数据库（服务器容器内路径 /app/data/app.sqlite3）：
 --   docker exec ai-goofish sh -c 'cp /app/data/app.sqlite3 /app/data/app.sqlite3.bak'

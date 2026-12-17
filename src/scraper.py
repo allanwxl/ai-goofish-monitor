@@ -55,6 +55,7 @@ from src.services.item_status_rechecker import (
     get_status_check_settings,
     run_status_recheck,
 )
+from src.services.item_status_service import classify_listing_status
 from src.services.price_history_service import (
     build_market_reference,
     load_price_snapshots,
@@ -352,6 +353,13 @@ async def fetch_item_detail(
             print("长时间休眠结束，现在将安全退出。")
             print("===================================================================")
             raise RiskControlError("FAIL_SYS_USER_VALIDATE")
+        # 详情页可见文案作为状态判定的辅助证据（已售出 / 已下架 / 不存在）
+        try:
+            page_text = await detail_page.locator("body").inner_text(timeout=3000)
+        except Exception:
+            page_text = ""
+        if isinstance(detail_json, dict) and page_text:
+            detail_json["__page_text"] = page_text[:5000]
         return detail_json
     finally:
         await detail_page.close()
@@ -1063,6 +1071,28 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
 
                                 user_id = await safe_get(seller_do, "sellerId")
 
+                                listing_status_payload = None
+                                try:
+                                    status_info = classify_listing_status(
+                                        detail_json,
+                                        expected_item_id=str(
+                                            item_data.get("商品ID") or ""
+                                        )
+                                        or None,
+                                        page_text=str(
+                                            detail_json.get("__page_text") or ""
+                                        ),
+                                    )
+                                    if status_info.probe_ok:
+                                        listing_status_payload = {
+                                            "status": status_info.status,
+                                            "checked_at": datetime.now().isoformat(),
+                                            "source": status_info.source,
+                                            "raw_code": status_info.raw_code,
+                                        }
+                                except Exception:
+                                    listing_status_payload = None
+
                                 # 构建基础记录
                                 final_record = {
                                     "爬取时间": datetime.now().isoformat(),
@@ -1073,6 +1103,10 @@ async def scrape_xianyu(task_config: dict, debug_limit: int = 0):
                                     "商品信息": item_data,
                                     "卖家信息": {},
                                 }
+                                if listing_status_payload:
+                                    final_record["_listing_status"] = (
+                                        listing_status_payload
+                                    )
                                 price_reference = build_market_reference(
                                     keyword=keyword,
                                     item=item_data,
